@@ -28,6 +28,7 @@ Repository = "https://github.com/Qriist/mcp-bridge"
 [project.scripts]
 mcp-bridge = "mcp_bridge.__main__:cli"
 mcp-bridge-import = "mcp_bridge.import_allowlist:cli"
+mcp-bridge-generate-shims = "mcp_bridge.generate_shims:cli"
 
 [tool.setuptools.packages.find]
 include = ["mcp_bridge*"]

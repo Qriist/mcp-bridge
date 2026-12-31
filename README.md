@@ -10,10 +10,12 @@ JSON-RPC 2.0.
 pip install -e .
 ```
 
-This gives you two commands:
+This gives you three commands:
 
 - `mcp-bridge` — the bridge itself
 - `mcp-bridge-import` — seeds the allowlist and schema registry for a server
+- `mcp-bridge-generate-shims` — emits best-effort CLI shim templates for a
+  server's tools, each paired with its verbatim source schema
 
 ## Usage
 
@@ -118,6 +120,39 @@ the version it saw, de-duplicates identical shapes, and never overwrites
 existing versions. Old versions' shapes stay on disk as evidence. If you call
 with a version that has no registered shape, the bridge halts — fail-closed,
 never a fallback to a nearest version.
+
+## Generating shim templates
+
+For projects that want per-tool CLI wrappers, `mcp-bridge-generate-shims`
+emits **best-effort templates** — mechanical, correct-but-minimal starting
+points — one per tool, each paired with its verbatim source schema:
+
+```bash
+mcp-bridge uuid_md list                                # refresh evidence
+mcp-bridge-generate-shims uuid_md --out shims/         # --out is REQUIRED
+```
+
+`--out` has **no default**: shims are written only where you point them, so
+multiple projects drive to their own locations. The output is:
+
+```
+shims/
+  bridge_call.py            shared wrapper that invokes the bridge
+  <tool>.py                 best-effort CLI shim template per tool
+  <tool>.schema.json        the tool's inputSchema, verbatim
+```
+
+The generated shims are derived from the bridge's own logged `tools_listed`
+evidence — the server's actual words, not a re-implementation. Each template
+maps required properties to positional argv slots and optional properties to
+`--kebab-case` flags with type coercion.
+
+**They are templates, not finished tools.** They deliberately omit batching
+and content-file ergonomics, which are convenience decisions the schema does
+not state. Adapt them as needed. The `.schema.json` beside each shim is the
+authoritative contract — it is the durable reference that outlives the bridge,
+useful for anyone adapting the tooling to a different transport or a future
+harness with native MCP support.
 
 ## Instructions for an AI assistant
 

@@ -368,5 +368,117 @@ class TestFailureLinkage(unittest.TestCase):
             w.close()
 
 
+# ---------------------------------------------------------------- shim generation
+
+class TestGenerateShims(unittest.TestCase):
+    """The generator emits best-effort shim templates + verbatim schemas,
+    only to an explicit --out directory. No default location."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.out = Path(self.tmp) / "shims"
+
+    def _write_evidence(self, server: str, tools: list) -> None:
+        """Write a tools_listed event into a wirelog the generator reads."""
+        from mcp_bridge import generate_shims as gs
+        # The generator reads WORKSPACE/wirelogs/<server>.db; monkeypatch
+        # WORKSPACE to a temp dir and seed the evidence there.
+        self._orig_workspace = gs.WORKSPACE
+        gs.WORKSPACE = Path(self.tmp)
+        (Path(self.tmp) / "wirelogs").mkdir(parents=True, exist_ok=True)
+        import sqlite3 as _sqlite3
+        conn = _sqlite3.connect(str(Path(self.tmp) / "wirelogs" / f"{server}.db"))
+        conn.execute(
+            "CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT,"
+            " ts REAL, session_id TEXT, server TEXT, kind TEXT, tool TEXT,"
+            " outcome TEXT, payload TEXT, payload_sha512 TEXT, prev_hash TEXT,"
+            " detail TEXT)")
+        conn.execute(
+            "INSERT INTO events (ts, session_id, server, kind, detail)"
+            " VALUES (1, 's', ?, 'tools_listed', ?)",
+            (server, json.dumps({"tools": tools,
+                                 "names": [t["name"] for t in tools]})))
+        conn.commit()
+        conn.close()
+
+    def tearDown(self):
+        from mcp_bridge import generate_shims as gs
+        if hasattr(self, "_orig_workspace"):
+            gs.WORKSPACE = self._orig_workspace
+
+    def test_missing_out_halts(self):
+        from mcp_bridge import generate_shims as gs
+        with self.assertRaises(SystemExit) as ctx:
+            # cli() with no --out must halt loud.
+            old_argv = sys.argv
+            sys.argv = ["generate_shims", "srv"]
+            try:
+                gs.cli()
+            finally:
+                sys.argv = old_argv
+        self.assertIn("--out is required", str(ctx.exception))
+
+    def test_generates_shim_and_schema_per_tool(self):
+        from mcp_bridge import generate_shims as gs
+        tools = [{"name": "md_test", "description": "A test tool.",
+                  "inputSchema": {"type": "object",
+                                  "properties": {"path": {"type": "string"},
+                                                 "level": {"type": "integer"}},
+                                  "required": ["path"]}}]
+        self._write_evidence("srv", tools)
+        written = gs.generate("srv", self.out)
+        # bridge_call.py + md_test.py + md_test.schema.json = 3 files
+        self.assertEqual(len(written), 3)
+        self.assertTrue((self.out / "bridge_call.py").is_file())
+        self.assertTrue((self.out / "md_test.py").is_file())
+        self.assertTrue((self.out / "md_test.schema.json").is_file())
+
+    def test_schema_is_verbatim(self):
+        from mcp_bridge import generate_shims as gs
+        schema = {"type": "object", "properties": {"path": {"type": "string"}},
+                  "required": ["path"]}
+        tools = [{"name": "md_test", "description": "", "inputSchema": schema}]
+        self._write_evidence("srv", tools)
+        gs.generate("srv", self.out)
+        written_schema = json.loads(
+            (self.out / "md_test.schema.json").read_text(encoding="utf-8"))
+        self.assertEqual(written_schema, schema)
+
+    def test_generated_shim_is_valid_python(self):
+        import ast
+        from mcp_bridge import generate_shims as gs
+        tools = [{"name": "md_test", "description": "Doc.",
+                  "inputSchema": {"type": "object",
+                                  "properties": {"path": {"type": "string"},
+                                                 "n": {"type": "integer"}},
+                                  "required": ["path"]}}]
+        self._write_evidence("srv", tools)
+        gs.generate("srv", self.out)
+        src = (self.out / "md_test.py").read_text(encoding="utf-8")
+        ast.parse(src)  # raises if invalid
+
+    def test_required_become_positional_optional_become_flags(self):
+        from mcp_bridge import generate_shims as gs
+        tools = [{"name": "md_test", "description": "",
+                  "inputSchema": {"type": "object",
+                                  "properties": {"path": {"type": "string"},
+                                                 "level": {"type": "integer"}},
+                                  "required": ["path"]}}]
+        self._write_evidence("srv", tools)
+        gs.generate("srv", self.out)
+        src = (self.out / "md_test.py").read_text(encoding="utf-8")
+        # path is required -> positional argv[1]
+        self.assertIn('args["path"] = sys.argv[1]', src)
+        # level is optional -> --level flag with int coercion
+        self.assertIn('"--level" in sys.argv', src)
+        self.assertIn("int(sys.argv[idx + 1])", src)
+
+    def test_missing_evidence_halts(self):
+        from mcp_bridge import generate_shims as gs
+        gs.WORKSPACE = Path(self.tmp)  # no wirelog there
+        with self.assertRaises(SystemExit):
+            gs.generate("srv", self.out)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
