@@ -144,6 +144,11 @@ mcp-bridge --alias myproject uuid_md batch ops.json
 
 # Generate best-effort CLI shim templates + verbatim schemas
 mcp-bridge --alias myproject uuid_md generate --out shims/
+
+# Inspect the wirelog — readable table, no SQL, no server spawn
+mcp-bridge --alias myproject uuid_md log --last 10
+mcp-bridge --alias myproject uuid_md log --failures
+mcp-bridge --alias myproject uuid_md log --forensics
 ```
 
 ### Flags
@@ -316,6 +321,14 @@ tool name, and the wirelog linkage. It does not extract tool-result
 semantics (uuids etc.); that is the caller's domain. **stderr stays the error
 signal only** — the halt message — so the agent reads the full picture from
 stdout whether the batch succeeded or failed.
+
+**Inspecting the wirelog.** `mcp-bridge --alias <alias> <server> log` renders
+events as a readable table — no SQL, and no server spawn (the wirelog exists
+to be inspected after runs, including failed ones where the server may be
+gone). Flags: `--last N` (default 20), `--failures` (failure-related events
+only), `--tool NAME` (literal strict `==`), `--forensics` (the
+`forensics_failures` view: failure/halt pairs with delivered payload and
+code). The log command is read-only — it adds no rows to the log it reads.
 
 **If a call fails.** The wirelog and the args file are your witnesses. Do not
 trust your own recall of what was sent. A failed emission keeps its full

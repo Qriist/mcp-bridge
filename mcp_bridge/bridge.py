@@ -95,7 +95,7 @@ _KEY_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 # Verb whitelist: exact strings. No abbreviations, no case folding.
 # `generate` dispatches to the sibling generator module (mcp_bridge.generate_shims)
 # rather than writing code inline — the bridge stays free of generation logic.
-VERBS = {"ping", "list", "call", "batch", "generate"}
+VERBS = {"ping", "list", "call", "batch", "generate", "log"}
 
 DEFAULT_TIMEOUT = 120.0
 
@@ -523,6 +523,183 @@ def cmd_list(client: McpClient, wire: Wirelog, server: str) -> None:
     for t in tools:
         desc = (t.get("description") or "").strip().splitlines()
         print(f"{t.get('name')}: {desc[0][:100] if desc else ''}")
+
+
+# ---------------------------------------------------------------- log
+
+# Failure-related kinds, for `log --failures`.
+_FAILURE_KINDS = ("halt", "schema_validation_failed", "failure_payload",
+                  "batch_abort", "batch_preflight_failed")
+
+# Failure-related outcome values.
+_FAILURE_OUTCOMES = ("fail", "error", "rpc_error")
+
+
+def cmd_log(wire_path: Path, args: list[str]) -> None:
+    """Render wirelog events as a readable table — no SQL, no server spawn.
+
+    The wirelog exists to be inspected AFTER runs, including failed ones
+    where the server may be gone, so `log` reads the database directly and
+    never spawns. Issue #8.
+
+    Flags:
+      --last N        limit to the N most recent matching events (default 20)
+      --failures      only failure-related events
+      --tool NAME     only events for this tool (literal strict ==)
+      --forensics     read the forensics_failures view (failure+halt pairs)
+
+    No --json flag: issue #6 was closed as not planned (the audience reads
+    text; the bridge adds no structured envelope).
+    """
+    import sqlite3
+
+    last: Optional[int] = None
+    failures_only = False
+    tool_filter: Optional[str] = None
+    forensics = False
+
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "--last":
+            if i + 1 >= len(args):
+                halt(None, "usage", "--last requires a number")
+            try:
+                last = int(args[i + 1])
+            except ValueError:
+                halt(None, "usage", f"--last value is not a number: {args[i + 1]!r}")
+            i += 2
+            continue
+        if tok == "--failures":
+            failures_only = True
+            i += 1
+            continue
+        if tok == "--tool":
+            if i + 1 >= len(args):
+                halt(None, "usage", "--tool requires a name")
+            tool_filter = args[i + 1]
+            i += 2
+            continue
+        if tok == "--forensics":
+            forensics = True
+            i += 1
+            continue
+        halt(None, "usage", f"log: unexpected argument {tok!r}")
+
+    if not wire_path.is_file():
+        halt(None, "log_failed",
+             f"no wirelog at {wire_path}. Run a command first "
+             f"(e.g. `mcp-bridge --alias <alias> <server> list`).")
+
+    conn = sqlite3.connect(f"file:{wire_path}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    try:
+        if forensics:
+            _render_forensics(conn, last, tool_filter)
+        else:
+            _render_events(conn, last, failures_only, tool_filter)
+    finally:
+        conn.close()
+
+
+def _render_events(conn, last: Optional[int], failures_only: bool,
+                   tool_filter: Optional[str]) -> None:
+    """Render rows from the events table."""
+    where: list[str] = []
+    params: list = []
+    if failures_only:
+        where.append("(outcome IN (%s) OR kind IN (%s))"
+                     % (",".join("?" * len(_FAILURE_OUTCOMES)),
+                        ",".join("?" * len(_FAILURE_KINDS))))
+        params.extend(_FAILURE_OUTCOMES)
+        params.extend(_FAILURE_KINDS)
+    if tool_filter is not None:
+        # Literal strict ==: no normalization, no case folding.
+        where.append("tool = ?")
+        params.append(tool_filter)
+
+    sql = "SELECT seq, ts, kind, tool, outcome, detail FROM events"
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY seq DESC"
+    limit = last if last is not None else 20
+    sql += f" LIMIT {int(limit)}"
+
+    rows = conn.execute(sql, params).fetchall()
+    if not rows:
+        print("(no matching events)")
+        return
+
+    # Oldest-first for readability.
+    rows = list(reversed(rows))
+    print(f"{'SEQ':>6}  {'TIME':<19} {'KIND':<26} {'TOOL':<20} OUTCOME")
+    for r in rows:
+        ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r["ts"]))
+        detail = _summarize_detail(r["detail"])
+        line = (f"{r['seq']:>6}  {ts:<19} {r['kind']:<26} "
+                f"{r['tool'] or '-':<20} {r['outcome'] or '-'}")
+        if detail:
+            line += f"  {detail}"
+        _print_text(line)
+
+
+def _render_forensics(conn, last: Optional[int],
+                      tool_filter: Optional[str]) -> None:
+    """Render rows from the forensics_failures view: failure+halt pairs."""
+    where: list[str] = []
+    params: list = []
+    if tool_filter is not None:
+        where.append("tool = ?")
+        params.append(tool_filter)
+
+    sql = ("SELECT failure_seq, failure_ts, tool, delivered_payload, "
+           "payload_sha512, failure_detail, halt_code, halt_message, "
+           "halt_points_at FROM forensics_failures")
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY failure_seq DESC"
+    limit = last if last is not None else 20
+    sql += f" LIMIT {int(limit)}"
+
+    rows = conn.execute(sql, params).fetchall()
+    if not rows:
+        print("(no failure records)")
+        return
+
+    rows = list(reversed(rows))
+    for r in rows:
+        ts = time.strftime("%Y-%m-%d %H:%M:%S",
+                           time.localtime(r["failure_ts"]))
+        _print_text(f"--- failure seq {r['failure_seq']} @ {ts} "
+                    f"tool={r['tool'] or '-'} ---")
+        if r["delivered_payload"]:
+            _print_text(f"  delivered: {r['delivered_payload'][:300]}")
+        if r["halt_code"]:
+            _print_text(f"  halt:      {r['halt_code']}")
+        if r["halt_message"]:
+            _print_text(f"  message:   {r['halt_message'][:300]}")
+        if r["failure_detail"]:
+            _print_text(f"  detail:    {r['failure_detail'][:300]}")
+
+
+def _summarize_detail(detail_json: Optional[str]) -> str:
+    """A short one-line summary of an event's detail, for the table."""
+    if not detail_json:
+        return ""
+    try:
+        d = json.loads(detail_json)
+    except (json.JSONDecodeError, TypeError):
+        return ""
+    if not isinstance(d, dict):
+        return ""
+    # Prefer the most informative keys, in order.
+    for key in ("message", "error", "code", "reason", "step", "count",
+                "version", "path", "failure_seq"):
+        if key in d:
+            val = d[key]
+            text = str(val)
+            return f"{key}={text[:80]}"
+    return ""
 
 
 def cmd_call(client: McpClient, wire: Wirelog, server: str,
@@ -1418,6 +1595,15 @@ def main(argv: list[str]) -> None:
                                            client_wirelog_path)
         wire_path = client_wirelog_path(alias, server_name)
         allowlist_file = client_allowlist_path(alias, server_name)
+
+        # `log` is a READ-ONLY inspection of the wirelog. It must not open a
+        # writing Wirelog (which would commit session_start + command rows
+        # and pollute the very log it is reading), and it needs no server.
+        # Evidence-before-action applies to actions; reading is not one.
+        # Issue #8.
+        if len(rest) >= 2 and rest[1] == "log":
+            cmd_log(wire_path, rest[2:])
+            return
 
         # Wirelog opens BEFORE anything else — evidence before action.
         session_id = f"{int(time.time())}-{os.getpid()}"

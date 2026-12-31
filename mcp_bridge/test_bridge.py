@@ -1364,5 +1364,146 @@ class TestStrictVersion(unittest.TestCase):
             w.close()
 
 
+# ---------------------------------------------------------------- log verb
+
+class TestLogVerb(unittest.TestCase):
+    """Issue #8: `log` renders wirelog events as a readable table, reading
+    the database directly. No SQL for the user, no server spawn, and —
+    critically — no writing Wirelog, so the log command does not pollute the
+    log it reads."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.db = Path(self.tmp) / "w.db"
+
+    def _seed(self, rows: list[tuple]) -> None:
+        """Seed the events table directly."""
+        import sqlite3
+        conn = sqlite3.connect(str(self.db))
+        conn.executescript("""
+            CREATE TABLE events (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts REAL NOT NULL, session_id TEXT NOT NULL, server TEXT NOT NULL,
+                kind TEXT NOT NULL, tool TEXT, outcome TEXT, payload TEXT,
+                payload_sha512 TEXT, prev_hash TEXT, detail TEXT);
+            CREATE VIEW forensics_failures AS
+            SELECT f.seq AS failure_seq, f.ts AS failure_ts, f.session_id,
+                   f.server, f.tool, f.payload AS delivered_payload,
+                   f.payload_sha512, f.detail AS failure_detail,
+                   h.seq AS halt_seq, h.outcome AS halt_code,
+                   json_extract(h.detail, '$.message') AS halt_message,
+                   json_extract(h.detail, '$.failure_seq') AS halt_points_at
+            FROM events f LEFT JOIN events h
+              ON h.kind='halt'
+              AND json_extract(h.detail, '$.failure_seq') = f.seq
+            WHERE f.kind IN ('schema_validation_failed','failure_payload');
+        """)
+        for kind, tool, outcome, detail in rows:
+            conn.execute(
+                "INSERT INTO events (ts, session_id, server, kind, tool,"
+                " outcome, detail) VALUES (1,'s','srv',?,?,?,?)",
+                (kind, tool, outcome,
+                 json.dumps(detail) if detail else None))
+        conn.commit()
+        conn.close()
+
+    def test_default_shows_recent(self):
+        import io, contextlib
+        self._seed([("command", None, None, None)] * 30)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            bridge.cmd_log(self.db, [])
+        out = buf.getvalue()
+        # Default limit is 20.
+        self.assertLess(out.count("\n"), 25)
+        self.assertIn("command", out)
+
+    def test_last_limits(self):
+        import io, contextlib
+        self._seed([("command", None, None, None)] * 30)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            bridge.cmd_log(self.db, ["--last", "3"])
+        # 3 data rows + 1 header line.
+        lines = [l for l in buf.getvalue().strip().splitlines() if l.strip()]
+        self.assertEqual(len(lines), 4)
+
+    def test_failures_filter(self):
+        import io, contextlib
+        self._seed([
+            ("command", None, None, None),
+            ("halt", None, "call_failed", {"message": "boom"}),
+            ("response", "md_x", "ok", None),
+            ("failure_payload", "md_x", "fail", {"reason": "isError"}),
+        ])
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            bridge.cmd_log(self.db, ["--failures"])
+        out = buf.getvalue()
+        self.assertIn("halt", out)
+        self.assertIn("failure_payload", out)
+        self.assertNotIn("command", out)
+
+    def test_tool_filter_literal_strict(self):
+        import io, contextlib
+        self._seed([
+            ("response", "md_append", "ok", None),
+            ("response", "md_get", "ok", None),
+        ])
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            bridge.cmd_log(self.db, ["--tool", "md_append"])
+        out = buf.getvalue()
+        self.assertIn("md_append", out)
+        self.assertNotIn("md_get", out)
+
+    def test_tool_filter_whitespace_matches_nothing(self):
+        # Literal strict ==: "md_append " must not match "md_append".
+        import io, contextlib
+        self._seed([("response", "md_append", "ok", None)])
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            bridge.cmd_log(self.db, ["--tool", "md_append "])
+        self.assertIn("no matching events", buf.getvalue())
+
+    def test_forensics_renders_pairs(self):
+        import io, contextlib
+        self._seed([
+            ("schema_validation_failed", "md_x", "fail", {"errors": []}),
+            ("halt", None, "schema_validation_failed",
+             {"message": "bad args", "failure_seq": 1}),
+        ])
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            bridge.cmd_log(self.db, ["--forensics"])
+        out = buf.getvalue()
+        self.assertIn("failure seq", out)
+        self.assertIn("halt:", out)
+
+    def test_missing_wirelog_halts(self):
+        with self.assertRaises(SystemExit):
+            bridge.cmd_log(Path(self.tmp) / "nope.db", [])
+
+    def test_unexpected_argument_halts(self):
+        self._seed([("command", None, None, None)])
+        with self.assertRaises(SystemExit):
+            bridge.cmd_log(self.db, ["--bogus"])
+
+    def test_log_does_not_write_to_the_wirelog(self):
+        # The log command must not add rows — reading is not an action.
+        import sqlite3
+        self._seed([("command", None, None, None)])
+        conn = sqlite3.connect(str(self.db))
+        before = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+        conn.close()
+        import io, contextlib
+        with contextlib.redirect_stdout(io.StringIO()):
+            bridge.cmd_log(self.db, [])
+        conn = sqlite3.connect(str(self.db))
+        after = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+        conn.close()
+        self.assertEqual(before, after)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
