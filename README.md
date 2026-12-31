@@ -319,7 +319,12 @@ it through verbatim — it does not re-wrap or curate it:
 - The **result file** (`--result-file`) carries the server's RAW result frame
   verbatim as JSON — `content`, `structuredContent`, `resultType`, everything
   the server sent — so a caller branching on the code reads the server's own
-  words via `json.loads`, not prose.
+  words via `json.loads`, not prose. **On failure** the same holds: if the
+  server responded, its error frame is written verbatim to the result file;
+  if the server never responded (timeout, write error), there is no frame to
+  pass through and the file is not created — the wirelog and emit-payload
+  file carry those records instead. The bridge never wraps a failure in an
+  invented `ok`/`error` envelope.
 
 Note the wire spelling is camelCase `structuredContent` (the MCP frame uses
 `model_dump(by_alias=True)`); the Python attribute is `structured_content`.

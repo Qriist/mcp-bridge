@@ -565,6 +565,15 @@ def cmd_call(client: McpClient, wire: Wirelog, server: str,
         code_part = ""
         if isinstance(structured, dict) and structured.get("code"):
             code_part = f" [{structured['code']}]"
+        # FAITHFULNESS (issue #2): when the server RESPONDED (we have its
+        # raw frame), write that frame verbatim to the result file — the
+        # caller's corruption-free readback channel carries the server's
+        # words, not a bridge-invented envelope. No-response failures
+        # (timeout, write error) have no frame to pass through; the wirelog
+        # and emit-payload file carry those records instead.
+        if result_file is not None and client._last_result_frame is not None:
+            _write_result_file_json(result_file, client._last_result_frame,
+                                    tool)
         halt(wire, "call_failed",
              f"call to {tool!r} returned error{code_part}: {content}",
              failure_seq=failure_seq)
@@ -827,6 +836,16 @@ def cmd_batch(client: McpClient, wire: Wirelog, server: str,
                                "structured_code": code,
                                "failure_seq": failure_seq,
                                "not_run": [j for j in range(i + 1, total)]})
+            # FAITHFULNESS (issue #2): the server responded, so write its
+            # raw frame verbatim to this step's result file (if any) — the
+            # caller's readback channel carries the server's words.
+            step_result_file = op.get("result_file")
+            if step_result_file is None and result_file is not None:
+                step_result_file = f"{result_file}.{i}"
+            if step_result_file is not None \
+                    and client._last_result_frame is not None:
+                _write_result_file_json(step_result_file,
+                                        client._last_result_frame, tool)
             code_part = f" [{code}]" if code else ""
             halt(wire, "batch_call_failed",
                  f"batch step {i} ({tool}) returned isError{code_part}: "

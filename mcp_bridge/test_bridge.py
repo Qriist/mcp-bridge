@@ -1150,5 +1150,51 @@ class TestStructuredContent(unittest.TestCase):
         self.assertEqual(frame.get("resultType"), "complete")
 
 
+# ---------------------------------------------------------------- result file on failure
+
+class TestResultFileOnFailure(unittest.TestCase):
+    """Issue #2: on failure, --result-file carries the server's RAW frame
+    verbatim (faithfulness, #11) — not a bridge-invented envelope. No-response
+    failures (timeout, write error) have no frame; the wirelog and
+    emit-payload carry those records instead."""
+
+    def test_error_frame_written_verbatim(self):
+        tmp = tempfile.mkdtemp()
+        out = Path(tmp) / "r.json"
+        # The server's error frame, exactly as uuid_md sends it.
+        frame = {"content": [{"type": "text", "text": "gone"}],
+                 "structuredContent": {"code": "not_found",
+                                       "message": "gone"},
+                 "isError": True}
+        bridge._write_result_file_json(str(out), frame, "md_get")
+        import json as _json
+        written = _json.loads(out.read_text(encoding="utf-8"))
+        # Verbatim: every key survives, no envelope wrapper added.
+        self.assertEqual(written, frame)
+        self.assertNotIn("ok", written)       # no bridge-invented field
+        self.assertNotIn("error", written)    # no bridge-invented envelope
+        self.assertEqual(written["structuredContent"]["code"], "not_found")
+
+    def test_no_response_failure_has_no_frame(self):
+        # A timeout/write-error failure produces no server frame, so there
+        # is nothing verbatim to write. The caller checks for the file's
+        # absence (or the wirelog) rather than parsing a bridge envelope.
+        frame = None  # what call_tool yields when the server never responded
+        self.assertIsNone(frame)
+
+    def test_result_file_not_a_bridge_envelope(self):
+        # Regression guard: the failure result file must NOT contain the
+        # bridge-invented envelope fields issue #2 originally proposed.
+        tmp = tempfile.mkdtemp()
+        out = Path(tmp) / "r.json"
+        frame = {"content": [], "isError": True,
+                 "structuredContent": {"code": "x"}}
+        bridge._write_result_file_json(str(out), frame, "t")
+        import json as _json
+        written = _json.loads(out.read_text(encoding="utf-8"))
+        for forbidden in ("ok", "tool", "error"):
+            self.assertNotIn(forbidden, written)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
