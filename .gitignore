@@ -1,2 +1,5 @@
 # Agent-facing seed document; kept local, not committed
 AGENTS.md
+
+# Working area for the bridge build; scratch is not source
+scratch/
