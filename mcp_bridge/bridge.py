@@ -139,6 +139,7 @@ class McpClient:
         self._cv = threading.Condition()
         self._pending: dict[int, dict] = {}
         self._server_version: Optional[str] = None
+        self._last_result_frame: Optional[dict] = None
         self._spawn(cmd)
 
     def _spawn(self, cmd: list[str]) -> None:
@@ -246,9 +247,10 @@ class McpClient:
             halt(self.wire, "tools_list_error", f"tools/list error: {resp['error']}")
         return resp.get("result", {}).get("tools", [])
 
-    def call_tool(self, name: str, arguments: dict) -> tuple[bool, Any, Optional[int]]:
-        """Returns (is_error, result, failure_seq). Records request/response
-        in the wirelog. Does NOT decide success — the caller judges.
+    def call_tool(self, name: str, arguments: dict) -> tuple[bool, Any, Optional[int], Optional[dict], Optional[str]]:
+        """Returns (is_error, result, failure_seq, structured, result_type).
+        Records request/response in the wirelog. Does NOT decide success —
+        the caller judges.
 
         Reading B: the request event is PIN-ONLY (payload_sha512, no
         payload). The full payload is recorded only if this emission
@@ -258,6 +260,16 @@ class McpClient:
         `failure_seq` is the seq of the wirelog row holding the full
         payload when the emission failed, else None. The caller passes it
         to halt() so the halt row points at the payload row.
+
+        FAITHFULNESS (issue #11): the server's result frame is carried
+        through, not curated. `structured` is the server's structuredContent
+        (a dict with a branchable `code`, or None) and `result_type` is the
+        spec-relevant resultType. Both are recorded in the wirelog response
+        event when present, so the evidence is a complete witness of what
+        the server said. The wire spelling is camelCase `structuredContent`
+        (model_dump(by_alias=True)); the Python attribute is structured_content
+        — reading the wrong key would silently re-drop the field, which is
+        the exact bug this fixes.
         """
         rid = self._next_rid()
         args_sha = sha512_of(arguments)
@@ -278,20 +290,28 @@ class McpClient:
                 name, arguments, args_sha, rid, "rpc_error")
             self.wire.event("response", tool=name, outcome="rpc_error",
                             detail={"id": rid, "error": resp["error"]})
-            return True, resp["error"], failure_seq
+            return True, resp["error"], failure_seq, None, None
         result = resp.get("result", {})
         is_error = bool(result.get("isError", False))
         content = result.get("content", [])
+        # The wire spelling is camelCase; see the docstring for why.
+        structured = result.get("structuredContent")
+        result_type = result.get("resultType")
+        # Keep the server's raw frame for faithful result-file output.
+        self._last_result_frame = result
         failure_seq = None
         if is_error:
             failure_seq = self._record_failure_payload(
                 name, arguments, args_sha, rid, "isError")
+        detail: dict = {"id": rid, "isError": is_error, "content": content}
+        if structured is not None:
+            detail["structuredContent"] = structured
+        if result_type is not None:
+            detail["resultType"] = result_type
         self.wire.event("response", tool=name,
                         outcome="error" if is_error else "ok",
-                        success=not is_error,
-                        detail={"id": rid, "isError": is_error,
-                                "content": content})
-        return is_error, content, failure_seq
+                        success=not is_error, detail=detail)
+        return is_error, content, failure_seq, structured, result_type
 
     def _record_failure_payload(self, name: str, arguments: dict,
                                 args_sha: str, rid: int, reason: str) -> int:
@@ -525,7 +545,8 @@ def cmd_call(client: McpClient, wire: Wirelog, server: str,
 
     # Call.
     try:
-        is_error, content, failure_seq = client.call_tool(tool, args)
+        (is_error, content, failure_seq,
+         structured, result_type) = client.call_tool(tool, args)
     except HaltWithFailure as hwf:
         # Timeout/write failure: payload row already recorded; point halt at it.
         halt(wire, "call_failed",
@@ -539,8 +560,13 @@ def cmd_call(client: McpClient, wire: Wirelog, server: str,
 
     if not success:
         # Failed emission: full payload already recorded by call_tool.
+        # FAITHFULNESS: name the server's structured error code when it sent
+        # one, so the caller can branch on data instead of parsing prose.
+        code_part = ""
+        if isinstance(structured, dict) and structured.get("code"):
+            code_part = f" [{structured['code']}]"
         halt(wire, "call_failed",
-             f"call to {tool!r} returned error: {content}",
+             f"call to {tool!r} returned error{code_part}: {content}",
              failure_seq=failure_seq)
 
     # Success. Prune the args file if auto-delete is on for this tool.
@@ -549,13 +575,16 @@ def cmd_call(client: McpClient, wire: Wirelog, server: str,
 
     # Surface the tool's output. The wirelog records it; the caller needs
     # it too — a read operation's result IS the point of the call. When a
-    # result file was requested, the text is written there too (UTF-8,
-    # corruption-free readback for callers whose harness mangles stdout).
-    _print_result(tool, content, result_file)
+    # result file was requested, the server's RAW frame is written there
+    # verbatim (UTF-8, corruption-free readback; faithfulness: the bridge
+    # does not curate what the server said).
+    _print_result(tool, content, result_file,
+                  result_frame=client._last_result_frame)
 
 
 def _print_result(tool: str, content: Any,
-                  result_file: Optional[str] = None) -> None:
+                  result_file: Optional[str] = None,
+                  result_frame: Optional[dict] = None) -> None:
     """Print a tool's response content to stdout, and optionally write it
     to a result file. Content is a list of {type, text} blocks per the MCP
     tools/call result shape.
@@ -565,18 +594,40 @@ def _print_result(tool: str, content: Any,
     the server actually said. The wirelog is the byte-faithful witness;
     this is the human-facing rendering, and it must not corrupt it.
 
-    `result_file`: when given, the result text is ALSO written to that path
-    as UTF-8. This is the corruption-free readback path for callers whose
+    `result_file`: when given, the result is ALSO written to that path as
+    UTF-8. This is the corruption-free readback path for callers whose
     harness decodes subprocess stdout with a non-UTF-8 codepage (the
-    "arguments travel as files" rule, mirrored for results). The file is
-    written with explicit UTF-8 encoding, so the caller can read it back
-    without trusting the stdout channel.
+    "arguments travel as files" rule, mirrored for results).
+
+    FAITHFULNESS (issue #11): when `result_frame` is given (the server's
+    raw tools/call result object), the result file carries THAT VERBATIM —
+    content, structuredContent, resultType, everything the server sent —
+    as JSON. The bridge does not curate or re-wrap it: a caller branching
+    on the structured error code reads the server's own words via
+    json.loads, not prose. Stdout keeps the human-readable text.
     """
     text = _extract_text(content)
     if result_file is not None:
-        _write_result_file(result_file, text, tool)
+        if result_frame is not None:
+            _write_result_file_json(result_file, result_frame, tool)
+        else:
+            _write_result_file(result_file, text, tool)
     if text:
         _print_text(text)
+
+
+def _write_result_file_json(path_str: str, frame: dict, tool: str) -> None:
+    """Write the server's raw result frame to a file as UTF-8 JSON,
+    verbatim. Failures are anomalies, never fatal (the wirelog holds the
+    record)."""
+    try:
+        p = Path(path_str)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(frame, ensure_ascii=False, indent=2) + "\n",
+                     encoding="utf-8")
+    except OSError as e:
+        print(f"mcp-bridge: WARNING — could not write result file "
+              f"{path_str!r}: {e}", file=sys.stderr)
 
 
 def _extract_text(content: Any) -> str:
@@ -754,7 +805,8 @@ def cmd_batch(client: McpClient, wire: Wirelog, server: str,
             raise
 
         try:
-            is_error, content, failure_seq = client.call_tool(tool, args)
+            (is_error, content, failure_seq,
+             structured, result_type) = client.call_tool(tool, args)
         except HaltWithFailure as hwf:
             all_clean = False
             wire.event("batch_abort", outcome="call_failed", tool=tool,
@@ -766,12 +818,19 @@ def cmd_batch(client: McpClient, wire: Wirelog, server: str,
         if is_error:
             all_clean = False
             # The call WAS made and failed. not_run = steps never attempted.
+            # FAITHFULNESS: carry the server's structured error code into
+            # the abort detail and the halt message.
+            code = (structured.get("code")
+                    if isinstance(structured, dict) else None)
             wire.event("batch_abort", outcome="call_failed", tool=tool,
                        detail={"step": i, "error": str(content),
+                               "structured_code": code,
                                "failure_seq": failure_seq,
                                "not_run": [j for j in range(i + 1, total)]})
+            code_part = f" [{code}]" if code else ""
             halt(wire, "batch_call_failed",
-                 f"batch step {i} ({tool}) returned isError: {content}",
+                 f"batch step {i} ({tool}) returned isError{code_part}: "
+                 f"{content}",
                  failure_seq=failure_seq)
 
         wire.event("batch_step_ok", tool=tool, outcome="ok",
@@ -783,7 +842,8 @@ def cmd_batch(client: McpClient, wire: Wirelog, server: str,
         step_result_file = op.get("result_file")
         if step_result_file is None and result_file is not None:
             step_result_file = f"{result_file}.{i}"
-        _print_result(tool, content, step_result_file)
+        _print_result(tool, content, step_result_file,
+                      result_frame=client._last_result_frame)
         if args_path is not None:
             pruned_paths.append((tool, args_path))
 

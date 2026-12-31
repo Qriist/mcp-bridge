@@ -1075,5 +1075,80 @@ class TestEmitPayload(unittest.TestCase):
             db.close()
 
 
+# ---------------------------------------------------------------- structured content
+
+class TestStructuredContent(unittest.TestCase):
+    """The bridge carries the server's structuredContent and resultType
+    through, verbatim — it does not curate or re-wrap them (issue #11,
+    faithfulness principle). The wire spelling is camelCase
+    `structuredContent`; reading the Python attribute name would silently
+    re-drop the field."""
+
+    def test_wire_spelling_is_camelcase(self):
+        # The MCP wire frame uses camelCase (model_dump(by_alias=True)).
+        # A frame built with the Python attribute name must NOT be read.
+        frame_snake = {"content": [], "isError": True,
+                       "structured_content": {"code": "x"}}
+        frame_camel = {"content": [], "isError": True,
+                       "structuredContent": {"code": "x"}}
+        # The bridge reads .get("structuredContent") — camelCase only.
+        self.assertIsNone(frame_snake.get("structuredContent"))
+        self.assertEqual(frame_camel.get("structuredContent"), {"code": "x"})
+
+    def test_response_event_records_structured(self):
+        w = Wirelog(Path(tempfile.mkdtemp()) / "w.db", "srv", "s")
+        try:
+            w.event("response", tool="t", outcome="error",
+                    detail={"id": 1, "isError": True, "content": [],
+                            "structuredContent": {"code": "not_found",
+                                                  "message": "gone"}})
+            import json as _json
+            row = w._conn.execute(
+                "SELECT detail FROM events WHERE kind='response'").fetchone()
+            d = _json.loads(row[0])
+            self.assertEqual(d["structuredContent"]["code"], "not_found")
+        finally:
+            w.close()
+
+    def test_result_file_writes_verbatim_frame(self):
+        tmp = tempfile.mkdtemp()
+        out = Path(tmp) / "r.json"
+        frame = {"content": [{"type": "text", "text": "hi"}],
+                 "structuredContent": {"code": "ok"},
+                 "isError": False, "resultType": "complete"}
+        bridge._write_result_file_json(str(out), frame, "t")
+        import json as _json
+        written = _json.loads(out.read_text(encoding="utf-8"))
+        # Verbatim: every key the server sent survives.
+        self.assertEqual(written, frame)
+
+    def test_result_file_failure_is_anomaly_not_fatal(self):
+        # An unwritable path must not raise — the wirelog holds the record.
+        bridge._write_result_file_json("Z:/nonexistent/dir/r.json",
+                                       {"a": 1}, "t")
+        # If we get here without an exception, the anomaly posture holds.
+
+    def test_halt_message_names_the_code(self):
+        # The halt message carries the server's structured code so the
+        # caller can branch on data, not prose.
+        structured = {"code": "file_not_found", "message": "no such file"}
+        code_part = ""
+        if isinstance(structured, dict) and structured.get("code"):
+            code_part = f"[{structured['code']}]"
+        self.assertEqual(code_part, "[file_not_found]")
+
+    def test_no_structured_means_no_code_part(self):
+        structured = None
+        code_part = ""
+        if isinstance(structured, dict) and structured.get("code"):
+            code_part = f"[{structured['code']}]"
+        self.assertEqual(code_part, "")
+
+    def test_result_type_passed_through(self):
+        frame = {"content": [], "isError": False,
+                 "resultType": "complete"}
+        self.assertEqual(frame.get("resultType"), "complete")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

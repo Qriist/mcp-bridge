@@ -308,6 +308,24 @@ ORDER BY failure_seq DESC;
 
 The wirelog lives at `~/.mcp-bridge/clients/<alias>/wirelogs/<server>.db`.
 
+**Structured error codes pass through.** When a server returns a structured
+error (`structuredContent` with a `code`, as uuid_md does), the bridge carries
+it through verbatim — it does not re-wrap or curate it:
+
+- The **halt message** names the code: `HALT — call_failed: call to
+  'md_get' returned error [not_found]: ...`
+- The **wirelog** response event records `structuredContent` (and
+  `resultType`) when present, so the evidence is a complete witness.
+- The **result file** (`--result-file`) carries the server's RAW result frame
+  verbatim as JSON — `content`, `structuredContent`, `resultType`, everything
+  the server sent — so a caller branching on the code reads the server's own
+  words via `json.loads`, not prose.
+
+Note the wire spelling is camelCase `structuredContent` (the MCP frame uses
+`model_dump(by_alias=True)`); the Python attribute is `structured_content`.
+The bridge reads the camelCase key — reading the attribute name would
+silently drop the field.
+
 **Success logging is off by default.** A clean call leaves no healthy-path
 record — only session structure. That is intentional. If you need the full
 record for a run, `success_logging` is a per-server toggle.
@@ -343,6 +361,10 @@ exact offending value and may offer a report-only near-miss hint.
 - **Linked failures.** A failed emission writes a failure row holding the full
   payload, plus a halt row whose `detail.failure_seq` points back at it. The
   `forensics_failures` view denormalizes the join.
+- **Faithful pass-through.** The server's result frame is carried through, not
+  curated: `structuredContent` and `resultType` reach the wirelog and the
+  result file verbatim, and the halt message names the structured error code.
+  The bridge adds no error translation.
 - **Arguments as files.** Arguments travel as JSON files on disk, never
   through shell quoting. Results can be read back from a UTF-8 file via
   `--result-file`.
