@@ -28,18 +28,19 @@ from __future__ import annotations
 import json
 import sqlite3
 import sys
-import time
 from pathlib import Path
 
-HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
+from mcp_bridge.schema_registry import SchemaRegistry
+from mcp_bridge.wirelog import sha512_of
 
-from schema_registry import SchemaRegistry  # noqa: E402
-from wirelog import sha512_of  # noqa: E402
+# Workspace resolution: same rule as the bridge — servers.json and the
+# runtime artifacts live relative to the CURRENT WORKING DIRECTORY, so each
+# project gets its own registry and evidence.
+WORKSPACE = Path.cwd()
 
 
 def load_registry() -> dict:
-    p = HERE / "servers.json"
+    p = WORKSPACE / "servers.json"
     if not p.is_file():
         raise SystemExit(f"import_allowlist: HALT — registry not found: {p}")
     return json.loads(p.read_text(encoding="utf-8"))
@@ -50,7 +51,7 @@ def latest_tools_listed(server: str) -> dict:
 
     Fail-closed: no wirelog, no event — loud halt naming what is missing.
     """
-    db = HERE / "wirelogs" / f"{server}.db"
+    db = WORKSPACE / "wirelogs" / f"{server}.db"
     if not db.is_file():
         raise SystemExit(
             f"import_allowlist: HALT — no wirelog for {server!r} at {db};"
@@ -80,8 +81,8 @@ def main(argv: list[str]) -> None:
             f"import_allowlist: HALT — server {server!r} is not in the registry")
 
     entry = registry[server]
-    allowlist_path = HERE / entry["allowlist_path"]
-    schema_path = HERE / entry["schema_registry_path"]
+    allowlist_path = WORKSPACE / entry["allowlist_path"]
+    schema_path = WORKSPACE / entry["schema_registry_path"]
 
     evidence = latest_tools_listed(server)
     tools = evidence.get("tools", [])
@@ -128,5 +129,10 @@ def main(argv: list[str]) -> None:
     print("import_allowlist: done")
 
 
-if __name__ == "__main__":
+def cli() -> None:
+    """Zero-arg console-script entry: reads sys.argv."""
     main(sys.argv)
+
+
+if __name__ == "__main__":
+    cli()

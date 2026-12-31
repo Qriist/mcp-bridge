@@ -25,7 +25,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any, Optional
 
-from wirelog import canonical_bytes, sha512_of
+from mcp_bridge.wirelog import canonical_bytes, sha512_of
 
 REGISTRY_SCHEMA_VERSION = 1
 

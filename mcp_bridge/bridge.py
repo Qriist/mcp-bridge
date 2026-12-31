@@ -51,12 +51,19 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
-from gate import GateError, check_name, load_allowlist
-from schema_registry import SchemaRegistry, SchemaRegistryError
-from wirelog import Wirelog, sha512_of, canonical_bytes
+from mcp_bridge.gate import GateError, check_name, load_allowlist
+from mcp_bridge.schema_registry import SchemaRegistry, SchemaRegistryError
+from mcp_bridge.wirelog import Wirelog, sha512_of, canonical_bytes
 
 BRIDGE_VERSION = "0.1.0"
-HERE = Path(__file__).resolve().parent
+
+# Workspace resolution: the bridge reads servers.json and writes its runtime
+# artifacts (wirelogs, allowlists, schema registry) relative to the CURRENT
+# WORKING DIRECTORY, not the package location. Each project runs the bridge
+# from its own folder and gets its own registry and evidence. This is what
+# makes the bridge consumable from many projects via pip install -e: the
+# package is shared, the workspace is per-project.
+WORKSPACE = Path.cwd()
 
 # The one hash algorithm for this project: SHA-512, everywhere.
 # (Imported from wirelog so there is exactly one place it is chosen.)
@@ -683,11 +690,11 @@ def main(argv: list[str]) -> None:
         result_file = rest[1]
         rest = rest[2:]
 
-    registry = load_registry(HERE / "servers.json")
+    registry = load_registry(WORKSPACE / "servers.json")
     entry = resolve_server(registry, server_name)
 
     # Wirelog opens BEFORE anything else — evidence before action.
-    wire_path = HERE / "wirelogs" / f"{server_name}.db"
+    wire_path = WORKSPACE / "wirelogs" / f"{server_name}.db"
     session_id = f"{int(time.time())}-{os.getpid()}"
     try:
         wire = Wirelog(wire_path, server_name, session_id)
@@ -734,8 +741,8 @@ def main(argv: list[str]) -> None:
     allowlist: Optional[list[str]] = None
     schema_registry: Optional[SchemaRegistry] = None
     if verb in ("call", "batch"):
-        allowlist = load_allowlist(HERE / allowlist_path)
-        schema_registry = SchemaRegistry(HERE / schema_registry_path)
+        allowlist = load_allowlist(WORKSPACE / allowlist_path)
+        schema_registry = SchemaRegistry(WORKSPACE / schema_registry_path)
 
     # Spawn + handshake.
     client = McpClient(wire, cmd, timeout)

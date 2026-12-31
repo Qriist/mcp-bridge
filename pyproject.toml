@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mcp-bridge"
+version = "0.1.0"
+description = "Generic stdio MCP client: one harness-side tool to drive any stdio MCP server over newline-delimited JSON-RPC 2.0."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Qriist" }]
+keywords = ["mcp", "stdio", "json-rpc", "bridge", "client"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Topic :: Software Development :: Libraries",
+]
+dependencies = [
+    "jsonschema>=4.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/Qriist/mcp-bridge"
+Repository = "https://github.com/Qriist/mcp-bridge"
+
+[project.scripts]
+mcp-bridge = "mcp_bridge.__main__:cli"
+mcp-bridge-import = "mcp_bridge.import_allowlist:cli"
+
+[tool.setuptools.packages.find]
+include = ["mcp_bridge*"]
+
+[tool.setuptools]
+py-modules = []

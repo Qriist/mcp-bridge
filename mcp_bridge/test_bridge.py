@@ -1,8 +1,7 @@
 """Tests for the mcp-bridge, asserting against the wirelog (the witness),
 not stdout. Each test covers a settled rule from the 2026-12-31 rulings.
 
-Run: python -m unittest discover -s scratch -p "test_*.py"
-     (or: python scratch/test_bridge.py)
+Run: python -m unittest mcp_bridge.test_bridge
 """
 
 from __future__ import annotations
@@ -16,13 +15,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
-
-import bridge  # noqa: E402
-from gate import GateError, check_name, load_allowlist  # noqa: E402
-from wirelog import Wirelog, sha512_of, canonical_bytes  # noqa: E402
-from schema_registry import SchemaRegistry, SchemaRegistryError  # noqa: E402
+from mcp_bridge import bridge
+from mcp_bridge.gate import GateError, check_name, load_allowlist
+from mcp_bridge.wirelog import Wirelog, sha512_of, canonical_bytes
+from mcp_bridge.schema_registry import SchemaRegistry, SchemaRegistryError
 
 
 # ---------------------------------------------------------------- gate
