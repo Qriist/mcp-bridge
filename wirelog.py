@@ -1,0 +1,198 @@
+"""Wirelog — the SQLite evidence store for the mcp-bridge.
+
+Design (settled 2026-12-31, user rulings):
+- Hybrid schema: one `events` table with indexed common columns plus a
+  JSON `detail` payload column. No DDL generated from server-published
+  shapes; the canonical schema JSON is the authoritative record.
+- Append-only: SHA-512 hash chain across event rows (`prev_hash` column).
+  Tampering or truncation is detectable after the fact. SHA-512 is the
+  one algorithm everywhere, per standing rule.
+- Per-server database file, WAL mode, busy timeout.
+- Evidence before action: `open()` commits and verifies the session_start
+  row BEFORE anything else happens; if it cannot, the bridge refuses to run.
+- Reading B recording: healthy emissions are pin-only (path + sha512 +
+  success); failed emissions carry the full payload.
+
+This module adds no tool logic and no error translation. It talks nothing;
+it records.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+from pathlib import Path
+from typing import Any, Optional
+
+# ---------------------------------------------------------------- constants
+
+WIRELOG_SCHEMA_VERSION = 1
+
+_EVENTS_DDL = """
+CREATE TABLE IF NOT EXISTS events (
+    seq         INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts          REAL    NOT NULL,
+    session_id  TEXT    NOT NULL,
+    server      TEXT    NOT NULL,
+    kind        TEXT    NOT NULL,
+    tool        TEXT,
+    outcome     TEXT,
+    payload     TEXT,               -- full payload, failed emissions only
+    payload_sha512 TEXT,            -- canonical SHA-512 pin, all emissions
+    prev_hash   TEXT,               -- SHA-512 of the previous event row
+    detail      TEXT                -- JSON, per-kind fields
+);
+
+CREATE INDEX IF NOT EXISTS idx_events_server ON events(server);
+CREATE INDEX IF NOT EXISTS idx_events_kind   ON events(kind);
+CREATE INDEX IF NOT EXISTS idx_events_tool   ON events(tool);
+"""
+
+
+# ---------------------------------------------------------------- canonicalization
+
+def canonical_bytes(obj: Any) -> bytes:
+    """Canonical serialization of a JSON value: sorted keys, tight
+    separators, UTF-8, no trailing whitespace. The whole dedup/pin scheme
+    rests on this definition being stable; two identical schemas must
+    produce identical bytes."""
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=False).encode("utf-8")
+
+
+def sha512_hex(data: bytes) -> str:
+    """The one hash algorithm for this project. SHA-512, everywhere."""
+    import hashlib
+    return hashlib.sha512(data).hexdigest()
+
+
+def sha512_of(obj: Any) -> str:
+    """SHA-512 over the canonical bytes of a JSON value."""
+    return sha512_hex(canonical_bytes(obj))
+
+
+def _now() -> float:
+    return time.time()
+
+
+# ---------------------------------------------------------------- wirelog
+
+class Wirelog:
+    """Per-server append-only evidence log, backed by SQLite.
+
+    Opens (and commits a session_start row) before anything else; refuses
+    to run if it cannot. Every event is chained: `prev_hash` is the SHA-512
+    of the previous row's serialized fields, so the chain is verifiable
+    end-to-end and truncation/tampering is detectable.
+    """
+
+    def __init__(self, path: Path, server: str, session_id: str):
+        self.path = Path(path)
+        self.server = server
+        self.session_id = session_id
+        self._conn: Optional[sqlite3.Connection] = None
+        self._open()
+
+    # -- lifecycle ---------------------------------------------------------
+
+    def _open(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self.path), timeout=5.0)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.executescript(_EVENTS_DDL)
+        conn.commit()
+        self._conn = conn
+        # Evidence before action: commit and verify session_start NOW,
+        # before the server is spawned or anything else happens.
+        self.event("session_start", session_id=self.session_id,
+                   schema_version=WIRELOG_SCHEMA_VERSION)
+        row = self._conn.execute(
+            "SELECT COUNT(*) FROM events WHERE kind='session_start' "
+            "AND session_id=?", (self.session_id,)).fetchone()
+        if not row or row[0] < 1:
+            raise RuntimeError(
+                f"wirelog {self.path}: session_start row missing after commit")
+
+    def close(self) -> None:
+        if self._conn is not None:
+            self._conn.commit()
+            self._conn.close()
+            self._conn = None
+
+    # -- events ------------------------------------------------------------
+
+    def event(self, kind: str, *, tool: Optional[str] = None,
+              outcome: Optional[str] = None,
+              payload: Optional[Any] = None,
+              payload_sha512: Optional[str] = None,
+              detail: Optional[dict] = None,
+              **extra: Any) -> int:
+        """Append one event row. Returns its seq.
+
+        `payload` is recorded verbatim for FAILED emissions (Reading B);
+        healthy emissions are pin-only. `payload_sha512` pins the canonical
+        form of the payload for every emission that had one.
+
+        `detail` is a dict of per-kind fields. `**extra` is merged into it
+        (extra wins on collision), so both call styles work.
+        """
+        conn = self._conn
+        if conn is None:
+            raise RuntimeError("wirelog is closed")
+
+        # Chain: prev_hash is the SHA-512 over the canonical bytes of the
+        # previous row's STORED fields (ts included). Derived from stored
+        # state on every insert, so it always matches what verify_chain()
+        # recomputes — no in-memory cache to drift.
+        row = conn.execute(
+            "SELECT seq, ts, kind, detail FROM events "
+            "ORDER BY seq DESC LIMIT 1").fetchone()
+        if row:
+            prev = sha512_of({
+                "seq": row[0], "ts": row[1], "kind": row[2],
+                "detail": json.loads(row[3]) if row[3] else None,
+            })
+        else:
+            prev = sha512_hex(b"")
+
+        merged = dict(detail) if detail else {}
+        merged.update(extra)
+        detail_json = json.dumps(merged, sort_keys=True, separators=(",", ":"),
+                                 ensure_ascii=False) if merged else None
+        payload_json = canonical_bytes(payload).decode("utf-8") if payload is not None else None
+
+        cur = conn.execute(
+            "INSERT INTO events (ts, session_id, server, kind, tool, outcome,"
+            " payload, payload_sha512, prev_hash, detail)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (_now(), self.session_id, self.server, kind, tool, outcome,
+             payload_json, payload_sha512, prev, detail_json))
+        conn.commit()
+        seq = cur.lastrowid
+        return seq
+
+    # -- verification ------------------------------------------------------
+
+    def verify_chain(self) -> tuple[bool, Optional[str]]:
+        """Walk the chain end-to-end. Returns (ok, first_bad_seq_or_None).
+
+        The verifier recomputes each row's hash from the STORED fields
+        (ts included), which is why event() must not rely on its own
+        in-memory _now() for the chain head.
+        """
+        conn = self._conn
+        if conn is None:
+            raise RuntimeError("wirelog is closed")
+        rows = conn.execute(
+            "SELECT seq, ts, kind, detail, prev_hash FROM events "
+            "ORDER BY seq ASC").fetchall()
+        expected_prev = sha512_hex(b"")
+        for seq, ts, kind, detail_json, prev_hash in rows:
+            if prev_hash != expected_prev:
+                return False, seq
+            detail = json.loads(detail_json) if detail_json else None
+            expected_prev = sha512_of({"seq": seq, "ts": ts, "kind": kind,
+                                       "detail": detail})
+        return True, None

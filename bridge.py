@@ -1,0 +1,685 @@
+"""mcp-bridge — generic stdio MCP client.
+
+One harness-side tool that lets ANY harness without native MCP support drive
+ANY stdio MCP server over newline-delimited JSON-RPC 2.0.
+
+Design (settled 2026-12-31, user rulings; see session record):
+- Registry-gated: servers.json maps server names to spawn commands. Unknown
+  name = loud halt. Duplicate keys = halt. No default branch anywhere.
+- Literal strict `==` gates: server name, tool name, verb. No normalizing
+  for acceptance. Near-miss hint is report-only.
+- Schema-validated: every call's arguments are validated against the
+  server's own published inputSchema, cached per (tool, version) in the
+  deduplicated schema store. Validate, NEVER coerce or repair.
+- Fail-closed everywhere: unknown server, unknown tool, malformed args,
+  unregistered version, dangling pointer — all halt loudly, naming the
+  exact offending value.
+- Evidence-first: the wirelog opens and commits session_start BEFORE the
+  server is spawned. If it cannot, the bridge refuses to run.
+- Reading B recording: healthy emissions are pin-only; failed emissions
+  carry the full payload.
+- Auto-delete: on success (bridge validation clean AND endpoint clean), the
+  bridge deletes the args file by default, per-tool toggleable. A batch
+  prunes nothing mid-flight; all step files are deleted only if the whole
+  batch completed clean. Deletion failure is an anomaly, never a failed call.
+- Arguments travel as files on disk, never through shell quoting.
+
+Usage:
+  python bridge.py <server> ping
+  python bridge.py <server> list
+  python bridge.py <server> call <tool_name> <args_file.json>
+  python bridge.py <server> batch <ops_file.json>
+
+  (optional) --timeout SECONDS   per-call timeout, default 120
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any, Optional
+
+from gate import GateError, check_name, load_allowlist
+from schema_registry import SchemaRegistry, SchemaRegistryError
+from wirelog import Wirelog, sha512_of, canonical_bytes
+
+BRIDGE_VERSION = "0.1.0"
+HERE = Path(__file__).resolve().parent
+
+# The one hash algorithm for this project: SHA-512, everywhere.
+# (Imported from wirelog so there is exactly one place it is chosen.)
+
+# Registry/allowlist key charset: exact, tight. A key outside this halts.
+_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+# Verb whitelist: exact strings. No abbreviations, no case folding.
+VERBS = {"ping", "list", "call", "batch"}
+
+DEFAULT_TIMEOUT = 120.0
+
+
+# ---------------------------------------------------------------- fail
+
+def halt(wire: Optional[Wirelog], code: str, message: str) -> None:
+    """Fail loud. Record the halt in the wirelog if it is open, then raise."""
+    if wire is not None:
+        try:
+            wire.event("halt", outcome=code, detail={"message": message})
+        except Exception:
+            pass
+    print(f"mcp-bridge: HALT — {code}: {message}", file=sys.stderr)
+    raise SystemExit(2)
+
+
+# ---------------------------------------------------------------- registry
+
+def load_registry(path: Path) -> dict:
+    """Parse servers.json. Duplicate keys halt (Python's json.load silently
+    keeps the last — that is exactly the silent resolution the standing rules
+    forbid). Keys outside the tight charset halt. No default branch."""
+    p = Path(path)
+    if not p.is_file():
+        raise SystemExit(f"mcp-bridge: HALT — registry not found: {p}")
+
+    def _no_dupes(pairs: list) -> dict:
+        seen = set()
+        for k, _ in pairs:
+            if k in seen:
+                raise SystemExit(
+                    f"mcp-bridge: HALT — duplicate registry key {k!r} in {p}")
+            seen.add(k)
+        return dict(pairs)
+
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"), object_pairs_hook=_no_dupes)
+    except json.JSONDecodeError as e:
+        raise SystemExit(f"mcp-bridge: HALT — registry {p} is not valid JSON: {e}") from e
+
+    if not isinstance(data, dict):
+        raise SystemExit(f"mcp-bridge: HALT — registry {p} must be a JSON object")
+
+    for name in data:
+        if not _KEY_RE.match(name):
+            raise SystemExit(
+                f"mcp-bridge: HALT — registry key {name!r} outside allowed "
+                f"charset [A-Za-z0-9_.-]")
+
+    return data
+
+
+def resolve_server(registry: dict, name: object) -> dict:
+    """Literal strict `==` against registry keys. Unknown = loud halt naming
+    the offending value, with a report-only near-miss hint."""
+    if not isinstance(name, str):
+        halt(None, "server_name_invalid",
+             f"server name must be a string, got {type(name).__name__}: {name!r}")
+    if name in registry:
+        return registry[name]
+    hint = ""
+    stripped = name.strip()
+    if stripped != name and stripped in registry:
+        hint = f"; note: trailing/leading whitespace — {stripped!r} would match"
+    halt(None, "unknown_server",
+         f"server {name!r} is not in the registry{hint}")
+
+
+# ---------------------------------------------------------------- client
+
+class McpClient:
+    """Newline-delimited JSON-RPC 2.0 over the server's stdio."""
+
+    def __init__(self, wire: Wirelog, cmd: list[str], timeout: float):
+        self.wire = wire
+        self.timeout = timeout
+        self._rid = 0
+        self._proc: Optional[subprocess.Popen] = None
+        self._cv = threading.Condition()
+        self._pending: dict[int, dict] = {}
+        self._server_version: Optional[str] = None
+        self._spawn(cmd)
+
+    def _spawn(self, cmd: list[str]) -> None:
+        self.wire.event("spawn", detail={"cmd": cmd})
+        try:
+            self._proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=os.getcwd(),
+            )
+        except OSError as e:
+            halt(self.wire, "spawn_failed", f"cannot spawn {cmd!r}: {e}")
+        threading.Thread(target=self._read_stdout, daemon=True).start()
+        threading.Thread(target=self._drain_stderr, daemon=True).start()
+
+    def _read_stdout(self) -> None:
+        proc = self._proc
+        assert proc and proc.stdout
+        while True:
+            line = proc.stdout.readline()
+            if not line:
+                break
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line.decode("utf-8", "replace"))
+            except json.JSONDecodeError:
+                self.wire.event("anomaly", outcome="malformed_stdout",
+                                detail={"line": line.decode("utf-8", "replace")[:500]})
+                continue
+            with self._cv:
+                self._pending.setdefault(msg.get("id"), msg)
+                self._cv.notify_all()
+
+    def _drain_stderr(self) -> None:
+        proc = self._proc
+        assert proc and proc.stderr
+        while True:
+            line = proc.stderr.readline()
+            if not line:
+                break
+            text = line.decode("utf-8", "replace").rstrip()
+            if text:
+                self.wire.event("server_stderr", detail={"line": text[:1000]})
+
+    def _send(self, obj: dict) -> None:
+        proc = self._proc
+        assert proc and proc.stdin
+        data = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
+        try:
+            proc.stdin.write(data)
+            proc.stdin.flush()
+        except OSError as e:
+            halt(self.wire, "write_failed", f"cannot write to server stdin: {e}")
+
+    def _await(self, rid: int, what: str) -> dict:
+        deadline = time.monotonic() + self.timeout
+        with self._cv:
+            while rid not in self._pending:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    halt(self.wire, "timeout", f"no response to {what} within {self.timeout}s")
+                self._cv.wait(min(remaining, 1.0))
+            return self._pending.pop(rid)
+
+    def _next_rid(self) -> int:
+        self._rid += 1
+        return self._rid
+
+    def initialize(self) -> str:
+        rid = self._next_rid()
+        self._send({
+            "jsonrpc": "2.0", "id": rid, "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "mcp-bridge", "version": BRIDGE_VERSION},
+            },
+        })
+        resp = self._await(rid, "initialize")
+        if "error" in resp:
+            halt(self.wire, "initialize_error", f"initialize failed: {resp['error']}")
+        info = resp.get("result", {}).get("serverInfo", {})
+        self._server_version = info.get("version")
+        self.wire.event("initialized", outcome="ok",
+                        detail={"serverInfo": info,
+                                "version": self._server_version})
+        # Notify initialized.
+        self._send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        return self._server_version or ""
+
+    @property
+    def server_version(self) -> str:
+        return self._server_version or ""
+
+    def list_tools(self) -> list[dict]:
+        rid = self._next_rid()
+        self._send({"jsonrpc": "2.0", "id": rid, "method": "tools/list",
+                    "params": {}})
+        resp = self._await(rid, "tools/list")
+        if "error" in resp:
+            halt(self.wire, "tools_list_error", f"tools/list error: {resp['error']}")
+        return resp.get("result", {}).get("tools", [])
+
+    def call_tool(self, name: str, arguments: dict) -> tuple[bool, Any]:
+        """Returns (is_error, result). Records request/response in the
+        wirelog. Does NOT decide success — the caller judges.
+
+        Reading B: the request event is PIN-ONLY (payload_sha512, no
+        payload). The full payload is recorded only if this emission
+        FAILS (rpc_error, isError, or timeout), via failure_payload.
+        A healthy emission leaves no payload in the log.
+        """
+        rid = self._next_rid()
+        args_sha = sha512_of(arguments)
+        self.wire.event("request", tool=name, payload=None,
+                        payload_sha512=args_sha, detail={"id": rid})
+        self._send({"jsonrpc": "2.0", "id": rid, "method": "tools/call",
+                    "params": {"name": name, "arguments": arguments}})
+        try:
+            resp = self._await(rid, f"tools/call {name}")
+        except SystemExit:
+            # Timeout or write failure: record the payload before it halts.
+            self._record_failure_payload(name, arguments, args_sha, rid,
+                                         "timeout_or_write_failure")
+            raise
+        if "error" in resp:
+            self._record_failure_payload(name, arguments, args_sha, rid,
+                                         "rpc_error")
+            self.wire.event("response", tool=name, outcome="rpc_error",
+                            detail={"id": rid, "error": resp["error"]})
+            return True, resp["error"]
+        result = resp.get("result", {})
+        is_error = bool(result.get("isError", False))
+        content = result.get("content", [])
+        if is_error:
+            self._record_failure_payload(name, arguments, args_sha, rid,
+                                         "isError")
+        self.wire.event("response", tool=name,
+                        outcome="error" if is_error else "ok",
+                        detail={"id": rid, "isError": is_error,
+                                "content": content})
+        return is_error, content
+
+    def _record_failure_payload(self, name: str, arguments: dict,
+                                args_sha: str, rid: int, reason: str) -> None:
+        """Reading B: a FAILED emission records its full payload."""
+        self.wire.event("failure_payload", tool=name, outcome="fail",
+                        payload=arguments, payload_sha512=args_sha,
+                        detail={"id": rid, "reason": reason})
+
+    def close(self) -> None:
+        """Terminate the server process cleanly."""
+        proc = self._proc
+        if proc is None:
+            return
+        try:
+            if proc.stdin:
+                proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+        self._proc = None
+
+
+# ---------------------------------------------------------------- args
+
+def read_args_file(wire: Wirelog, path_str: str, expect: str) -> Any:
+    """Read an args file from disk. The ONLY channel arguments travel
+    through. Fail-closed: missing, empty, malformed, wrong-shape all halt,
+    naming the exact offending value."""
+    p = Path(path_str)
+    resolved = p.resolve()
+    wire.event("args_read", detail={"path_given": path_str,
+                                    "path_resolved": str(resolved)})
+    if not p.exists():
+        halt(wire, "args_file_missing", f"args file not found: {path_str}")
+    if not p.is_file():
+        halt(wire, "args_file_not_regular", f"args path is not a regular file: {path_str}")
+    try:
+        raw = p.read_bytes()
+    except OSError as e:
+        halt(wire, "args_file_unreadable", f"cannot read {path_str}: {e}")
+    if not raw:
+        halt(wire, "args_file_empty", f"args file is 0 bytes: {path_str}")
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError) as e:
+        halt(wire, "args_file_malformed", f"args file {path_str} is not valid JSON: {e}")
+    if expect == "object" and not isinstance(data, dict):
+        halt(wire, "args_file_wrong_shape",
+             f"args file {path_str} must contain an object, got {type(data).__name__}")
+    if expect == "list" and not isinstance(data, list):
+        halt(wire, "args_file_wrong_shape",
+             f"args file {path_str} must contain a list, got {type(data).__name__}")
+    return data
+
+
+# ---------------------------------------------------------------- validation
+
+def validate_arguments(wire: Wirelog, registry: SchemaRegistry,
+                      tool: str, version: str, arguments: dict) -> None:
+    """Validate arguments against the server's own published inputSchema.
+
+    Validate, NEVER coerce or repair. The bridge may reject arguments; it
+    may not fix them — no trimming, no dropping unknown keys, no filling
+    defaults, no type coercion. This keeps schema validation on the right
+    side of 'the bridge adds no tool logic'.
+    """
+    try:
+        schema = registry.get_shape(tool, version)
+    except SchemaRegistryError as e:
+        halt(wire, "schema_unregistered", str(e))
+
+    shape_sha = registry.shape_sha_for(tool, version)
+    wire.event("schema_validated", tool=tool, outcome="start",
+               detail={"version": version, "shape_sha512": shape_sha})
+
+    import jsonschema
+    validator_cls = jsonschema.validators.validator_for(schema)
+    validator = validator_cls(schema)
+    errors = sorted(validator.iter_errors(arguments), key=lambda e: e.path)
+    if errors:
+        # Record the FULL payload — this is a failed emission (Reading B).
+        wire.event("schema_validation_failed", tool=tool, outcome="fail",
+                   payload=arguments,
+                   payload_sha512=sha512_of(arguments),
+                   detail={"errors": [
+                       {"path": list(e.path), "message": e.message}
+                       for e in errors[:20]]})
+        halt(wire, "schema_validation_failed",
+             f"arguments for {tool!r} violate the published schema: "
+             + "; ".join(f"{'/'.join(map(str, e.path)) or '<root>'}: {e.message}"
+                         for e in errors[:5]))
+    wire.event("schema_validated", tool=tool, outcome="ok",
+               detail={"version": version, "shape_sha512": shape_sha})
+
+
+# ---------------------------------------------------------------- pruning
+
+def prune_args_file(wire: Wirelog, path_str: str, tool: str) -> None:
+    """Delete an args file after a fully-successful call. Deletion failure
+    is an anomaly, never a failed call: the evidence survives, only the
+    cleanup didn't. Each deletion is its own wirelog event."""
+    p = Path(path_str)
+    try:
+        p.unlink()
+        wire.event("args_pruned", tool=tool, outcome="ok",
+                   detail={"path": path_str})
+    except OSError as e:
+        wire.event("anomaly", outcome="prune_failed", tool=tool,
+                   detail={"path": path_str, "error": str(e)})
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_ping(client: McpClient, wire: Wirelog) -> None:
+    """Generic ping: the server spawned, the handshake completed, and we
+    can report its version. No tool name is involved — ping must be
+    harness-portable and server-agnostic."""
+    version = client.server_version
+    wire.event("ping", outcome="ok", detail={"version": version})
+    print(f"ping: ok (server version {version or 'unknown'})")
+
+
+def cmd_list(client: McpClient, wire: Wirelog, server: str) -> None:
+    tools = client.list_tools()
+    # Record the FULL tool records (name + inputSchema verbatim) in the
+    # evidence event, so import_allowlist can derive the allowlist AND the
+    # schemas from the bridge's own logged evidence — no re-implementation,
+    # no second MCP client, and the allowlist is demonstrably evidence-derived.
+    wire.event("tools_listed", outcome="ok",
+               count=len(tools),
+               names=[t.get("name") for t in tools],
+               tools=tools)
+    for t in tools:
+        desc = (t.get("description") or "").strip().splitlines()
+        print(f"{t.get('name')}: {desc[0][:100] if desc else ''}")
+
+
+def cmd_call(client: McpClient, wire: Wirelog, server: str,
+             allowlist: list[str], registry: SchemaRegistry,
+             auto_delete: dict, tool: str, args_path: str) -> None:
+    # Gate: literal strict ==.
+    try:
+        check_name(allowlist, tool)
+    except GateError as e:
+        halt(wire, "tool_not_allowed", str(e))
+
+    # Read args from disk — the only channel.
+    args = read_args_file(wire, args_path, expect="object")
+
+    # Validate against the published schema. Validate, never repair.
+    validate_arguments(wire, registry, tool, client.server_version, args)
+
+    # Call.
+    is_error, content = client.call_tool(tool, args)
+
+    # Judge success: bridge validation clean AND endpoint clean.
+    bridge_clean = True  # we got here, so validation passed
+    endpoint_clean = not is_error
+    success = bridge_clean and endpoint_clean
+
+    if not success:
+        # Failed emission: full payload already recorded by call_tool.
+        halt(wire, "call_failed",
+             f"call to {tool!r} returned error: {content}")
+
+    # Success. Prune the args file if auto-delete is on for this tool.
+    if _auto_delete_enabled(auto_delete, tool):
+        prune_args_file(wire, args_path, tool)
+
+    print(f"call: ok ({tool})")
+
+
+def cmd_batch(client: McpClient, wire: Wirelog, server: str,
+              allowlist: list[str], registry: SchemaRegistry,
+              auto_delete: dict, ops_path: str) -> None:
+    ops = read_args_file(wire, ops_path, expect="list")
+    total = len(ops)
+    all_clean = True
+    pruned_paths: list[str] = []
+
+    for i, op in enumerate(ops):
+        if not isinstance(op, dict) or "tool" not in op:
+            wire.event("batch_abort", outcome="malformed_step",
+                       detail={"step": i, "op": repr(op),
+                               "not_run": [j for j in range(i, total)]})
+            halt(wire, "batch_malformed_step",
+                 f"batch step {i} is not an object with a 'tool' key: {op!r}")
+
+        tool = op["tool"]
+        try:
+            check_name(allowlist, tool)
+        except GateError as e:
+            wire.event("batch_abort", outcome="tool_not_allowed", tool=tool,
+                       detail={"step": i, "error": str(e),
+                               "not_run": [j for j in range(i, total)]})
+            halt(wire, "tool_not_allowed", str(e))
+
+        wire.event("batch_step_start", tool=tool, outcome="start",
+                   detail={"step": i, "total": total})
+
+        if "args_file" in op:
+            args = read_args_file(wire, op["args_file"], expect="object")
+            args_path = op["args_file"]
+        elif "args" in op:
+            args = op["args"]
+            args_path = None
+        else:
+            wire.event("batch_abort", outcome="no_args", tool=tool,
+                       detail={"step": i,
+                               "not_run": [j for j in range(i, total)]})
+            halt(wire, "batch_step_no_args",
+                 f"batch step {i} ({tool}) has neither 'args' nor 'args_file'")
+
+        try:
+            validate_arguments(wire, registry, tool, client.server_version, args)
+        except SystemExit:
+            # The step was ATTEMPTED (args read, validation attempted) but
+            # the call never happened. not_run = steps never attempted.
+            wire.event("batch_abort", outcome="schema_failed", tool=tool,
+                       detail={"step": i,
+                               "not_run": [j for j in range(i + 1, total)]})
+            raise
+
+        is_error, content = client.call_tool(tool, args)
+        if is_error:
+            all_clean = False
+            # The call WAS made and failed. not_run = steps never attempted.
+            wire.event("batch_abort", outcome="call_failed", tool=tool,
+                       detail={"step": i, "error": str(content),
+                               "not_run": [j for j in range(i + 1, total)]})
+            halt(wire, "batch_call_failed",
+                 f"batch step {i} ({tool}) returned isError: {content}")
+
+        wire.event("batch_step_ok", tool=tool, outcome="ok",
+                   detail={"step": i, "total": total})
+        if args_path is not None:
+            pruned_paths.append((tool, args_path))
+
+    # Whole batch completed clean: prune step files — all-or-nothing at the
+    # BATCH level (a failed batch keeps ALL files), but the per-tool toggle
+    # decides WHICH files within a clean batch.
+    if all_clean:
+        for tool, path_str in pruned_paths:
+            if _auto_delete_enabled(auto_delete, tool):
+                prune_args_file(wire, path_str, tool)
+
+    print(f"batch: ok ({total} steps)")
+
+
+def _auto_delete_enabled(auto_delete: dict, tool: str) -> bool:
+    """Per-tool auto-delete toggle. Fixed schema: {"default": bool,
+    "tools": [exact names]}. Unknown keys halt. The tools list is matched
+    by the same literal strict == as the allowlist — --prune is not a
+    whitelist bypass."""
+    if not isinstance(auto_delete, dict):
+        halt(None, "auto_delete_malformed",
+             f"auto_delete must be an object, got {type(auto_delete).__name__}")
+    unknown = set(auto_delete) - {"default", "tools"}
+    if unknown:
+        halt(None, "auto_delete_unknown_key",
+             f"auto_delete has unknown key(s): {sorted(unknown)}")
+    default = auto_delete.get("default", True)
+    if not isinstance(default, bool):
+        halt(None, "auto_delete_malformed",
+             f"auto_delete.default must be a boolean, got {type(default).__name__}")
+    tools = auto_delete.get("tools", [])
+    if not isinstance(tools, list) or not all(isinstance(t, str) for t in tools):
+        halt(None, "auto_delete_malformed",
+             "auto_delete.tools must be a list of strings")
+    # Literal strict == against the tools list.
+    if tool in tools:
+        return True
+    if tool == "*":
+        return default
+    return default
+
+
+# ---------------------------------------------------------------- main
+
+def main(argv: list[str]) -> None:
+    args = argv[1:]
+    if not args:
+        halt(None, "usage",
+             "usage: bridge.py <server> <ping|list|call|batch> [args]")
+
+    server_name = args[0]
+    timeout = DEFAULT_TIMEOUT
+
+    # --timeout flag (exact string, operational not an argument).
+    rest = args[1:]
+    if rest and rest[0] == "--timeout":
+        if len(rest) < 2:
+            halt(None, "usage", "--timeout requires a value")
+        try:
+            timeout = float(rest[1])
+        except ValueError:
+            halt(None, "usage", f"--timeout value is not a number: {rest[1]!r}")
+        rest = rest[2:]
+
+    registry = load_registry(HERE / "servers.json")
+    entry = resolve_server(registry, server_name)
+
+    # Wirelog opens BEFORE anything else — evidence before action.
+    wire_path = HERE / "wirelogs" / f"{server_name}.db"
+    session_id = f"{int(time.time())}-{os.getpid()}"
+    try:
+        wire = Wirelog(wire_path, server_name, session_id)
+    except Exception as e:
+        halt(None, "wirelog_open_failed",
+             f"cannot open wirelog {wire_path}: {e} — refusing to run")
+
+    wire.event("command", detail={"argv": argv[1:], "server": server_name,
+                                  "timeout": timeout})
+
+    if not rest:
+        halt(wire, "usage", "missing verb; expected ping|list|call|batch")
+    verb = rest[0]
+
+    # Verb whitelist: exact strings. Report-only near-miss hint.
+    if verb not in VERBS:
+        hint = ""
+        stripped = verb.strip()
+        if stripped in VERBS:
+            hint = f"; note: trailing/leading whitespace — {stripped!r} would match"
+        halt(wire, "unknown_verb",
+             f"verb {verb!r} is not one of {sorted(VERBS)}{hint}")
+
+    # Load server config.
+    cmd = entry.get("command")
+    if not isinstance(cmd, list) or not cmd:
+        halt(wire, "registry_malformed",
+             f"server {server_name!r} has no valid 'command' list")
+    expected_version = entry.get("expected_version")
+    allowlist_path = entry.get("allowlist_path")
+    schema_registry_path = entry.get("schema_registry_path")
+    auto_delete = entry.get("auto_delete", {"default": True, "tools": []})
+
+    if not allowlist_path:
+        halt(wire, "registry_malformed",
+             f"server {server_name!r} has no 'allowlist_path' — refusing to run")
+    if not schema_registry_path:
+        halt(wire, "registry_malformed",
+             f"server {server_name!r} has no 'schema_registry_path' — refusing to run")
+
+    # Lazy-load the gates. `list` generates the evidence that import reads;
+    # `ping` is a connection check. Only `call`/`batch` gate on the
+    # allowlist and schema registry.
+    allowlist: Optional[list[str]] = None
+    schema_registry: Optional[SchemaRegistry] = None
+    if verb in ("call", "batch"):
+        allowlist = load_allowlist(HERE / allowlist_path)
+        schema_registry = SchemaRegistry(HERE / schema_registry_path)
+
+    # Spawn + handshake.
+    client = McpClient(wire, cmd, timeout)
+    version = client.initialize()
+
+    # Version pinning: a mismatch is a warning, never silently ignored.
+    if expected_version and version != expected_version:
+        wire.event("version_mismatch", outcome="warn",
+                   detail={"expected": expected_version, "actual": version})
+        print(f"mcp-bridge: WARNING — server version {version!r} != "
+              f"expected {expected_version!r} (evidence may span versions)",
+              file=sys.stderr)
+
+    try:
+        if verb == "ping":
+            cmd_ping(client, wire)
+        elif verb == "list":
+            cmd_list(client, wire, server_name)
+        elif verb == "call":
+            if len(rest) < 3:
+                halt(wire, "usage", "call <tool_name> <args_file.json>")
+            assert allowlist is not None and schema_registry is not None
+            cmd_call(client, wire, server_name, allowlist, schema_registry,
+                     auto_delete, rest[1], rest[2])
+        elif verb == "batch":
+            if len(rest) < 2:
+                halt(wire, "usage", "batch <ops_file.json>")
+            assert allowlist is not None and schema_registry is not None
+            cmd_batch(client, wire, server_name, allowlist, schema_registry,
+                      auto_delete, rest[1])
+    finally:
+        client.close()
+        if schema_registry is not None:
+            schema_registry.close()
+        wire.close()
+
+
+if __name__ == "__main__":
+    main(sys.argv)

@@ -1,5 +1,14 @@
 # Agent-facing seed document; kept local, not committed
 AGENTS.md
 
-# Working area for the bridge build; scratch is not source
+# Working/testing area; scratch is not source
 scratch/
+
+# Runtime artifacts — regenerable, not source
+wirelogs/
+allowlists/
+schema_registry/
+
+# Python bytecode
+__pycache__/
+*.pyc

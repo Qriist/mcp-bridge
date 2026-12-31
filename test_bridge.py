@@ -1,0 +1,303 @@
+"""Tests for the mcp-bridge, asserting against the wirelog (the witness),
+not stdout. Each test covers a settled rule from the 2026-12-31 rulings.
+
+Run: python -m unittest discover -s scratch -p "test_*.py"
+     (or: python scratch/test_bridge.py)
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+import bridge  # noqa: E402
+from gate import GateError, check_name, load_allowlist  # noqa: E402
+from wirelog import Wirelog, sha512_of, canonical_bytes  # noqa: E402
+from schema_registry import SchemaRegistry, SchemaRegistryError  # noqa: E402
+
+
+# ---------------------------------------------------------------- gate
+
+class TestGate(unittest.TestCase):
+    """Literal strict == at every lookup site. Zero normalizing for
+    acceptance. Near-miss hint is report-only."""
+
+    def test_exact_match_passes(self):
+        check_name(["md_write"], "md_write")  # no raise
+
+    def test_trailing_space_halted(self):
+        with self.assertRaises(GateError) as ctx:
+            check_name(["md_write"], "md_write ")
+        self.assertIn("md_write ", str(ctx.exception))
+
+    def test_leading_space_halted(self):
+        with self.assertRaises(GateError):
+            check_name(["md_write"], " md_write")
+
+    def test_case_halted(self):
+        with self.assertRaises(GateError):
+            check_name(["md_write"], "MD_WRITE")
+
+    def test_invisible_char_halted(self):
+        with self.assertRaises(GateError):
+            check_name(["md_write"], "md_w\u200brite")
+
+    def test_near_miss_hint_is_report_only(self):
+        # The hint must not change the outcome: still raises.
+        with self.assertRaises(GateError) as ctx:
+            check_name(["md_write"], "md_write ")
+        self.assertIn("would match", str(ctx.exception))
+
+    def test_non_string_halted(self):
+        with self.assertRaises(GateError):
+            check_name(["md_write"], 42)
+
+    def test_allowlist_must_be_json_array(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            json.dump({"not": "a list"}, f)
+            p = f.name
+        try:
+            with self.assertRaises(GateError):
+                load_allowlist(Path(p))
+        finally:
+            os.unlink(p)
+
+
+# ---------------------------------------------------------------- wirelog
+
+class TestWirelog(unittest.TestCase):
+    """SHA-512 hash chain; evidence before action; Reading B recording."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.db = Path(self.tmp) / "w.db"
+
+    def test_session_start_committed_on_open(self):
+        w = Wirelog(self.db, "srv", "sess-1")
+        try:
+            conn = sqlite3.connect(str(self.db))
+            n = conn.execute("SELECT COUNT(*) FROM events WHERE kind='session_start'").fetchone()[0]
+            self.assertEqual(n, 1)
+        finally:
+            w.close()
+
+    def test_chain_verifies(self):
+        w = Wirelog(self.db, "srv", "sess-1")
+        try:
+            w.event("command", detail={"a": 1})
+            w.event("request", tool="t", outcome="ok")
+            w.event("response", tool="t", outcome="ok")
+            ok, bad = w.verify_chain()
+            self.assertTrue(ok, f"chain broken at {bad}")
+        finally:
+            w.close()
+
+    def test_chain_detects_tampering(self):
+        w = Wirelog(self.db, "srv", "sess-1")
+        try:
+            w.event("command")
+            w.event("request", tool="t")
+            w.close()
+            # Tamper: mutate a stored detail field.
+            conn = sqlite3.connect(str(self.db))
+            conn.execute("UPDATE events SET detail='{\"a\":2}' WHERE seq=2")
+            conn.commit()
+            conn.close()
+            w2 = Wirelog.__new__(Wirelog)
+            w2._conn = sqlite3.connect(str(self.db))
+            ok, bad = w2.verify_chain()
+            self.assertFalse(ok)
+            self.assertIsNotNone(bad)
+        finally:
+            if w._conn:
+                w.close()
+
+    def test_reading_b_healthy_is_pin_only(self):
+        w = Wirelog(self.db, "srv", "sess-1")
+        try:
+            args = {"path": "x", "content": "y"}
+            # Healthy emission: pin-only, no payload.
+            w.event("request", tool="t", payload=None,
+                    payload_sha512=sha512_of(args))
+            row = w._conn.execute(
+                "SELECT payload, payload_sha512 FROM events WHERE kind='request'").fetchone()
+            self.assertIsNone(row[0])
+            self.assertEqual(row[1], sha512_of(args))
+        finally:
+            w.close()
+
+    def test_reading_b_failed_records_payload(self):
+        w = Wirelog(self.db, "srv", "sess-1")
+        try:
+            args = {"path": "x"}
+            w.event("failure_payload", tool="t", outcome="fail",
+                    payload=args, payload_sha512=sha512_of(args))
+            row = w._conn.execute(
+                "SELECT payload FROM events WHERE kind='failure_payload'").fetchone()
+            self.assertEqual(json.loads(row[0]), args)
+        finally:
+            w.close()
+
+    def test_canonical_bytes_stable(self):
+        a = {"b": 1, "a": 2}
+        b = {"a": 2, "b": 1}
+        self.assertEqual(canonical_bytes(a), canonical_bytes(b))
+        self.assertEqual(sha512_of(a), sha512_of(b))
+
+
+# ---------------------------------------------------------------- schema registry
+
+class TestSchemaRegistry(unittest.TestCase):
+    """Version-keyed, content-deduplicated, fail-closed on unregistered."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.reg = SchemaRegistry(Path(self.tmp) / "r.db")
+
+    def tearDown(self):
+        self.reg.close()
+
+    def test_register_and_get(self):
+        schema = {"type": "object", "required": ["a"]}
+        sha = self.reg.import_tool("t", "1.0", schema)
+        self.assertEqual(self.reg.get_shape("t", "1.0"), schema)
+
+    def test_dedup_identical_shapes(self):
+        schema = {"type": "object", "required": ["a"]}
+        sha1 = self.reg.import_tool("t1", "1.0", schema)
+        sha2 = self.reg.import_tool("t2", "1.0", schema)
+        self.assertEqual(sha1, sha2)
+        # One body, two pointers.
+        n = self.reg._conn.execute("SELECT COUNT(*) FROM shapes").fetchone()[0]
+        self.assertEqual(n, 1)
+
+    def test_different_shapes_different_bodies(self):
+        self.reg.import_tool("t", "1.0", {"type": "object"})
+        self.reg.import_tool("t", "2.0", {"type": "array"})
+        n = self.reg._conn.execute("SELECT COUNT(*) FROM shapes").fetchone()[0]
+        self.assertEqual(n, 2)
+
+    def test_unregistered_version_halts(self):
+        self.reg.import_tool("t", "1.0", {"type": "object"})
+        with self.assertRaises(SchemaRegistryError):
+            self.reg.get_shape("t", "9.9")
+
+    def test_unregistered_tool_halts(self):
+        with self.assertRaises(SchemaRegistryError):
+            self.reg.get_shape("nope", "1.0")
+
+    def test_accumulate_never_replaces(self):
+        self.reg.import_tool("t", "1.0", {"type": "object"})
+        self.reg.import_tool("t", "2.0", {"type": "array"})
+        self.assertEqual(self.reg.registered_versions("t"), ["1.0", "2.0"])
+        # Both shapes still resolve.
+        self.assertEqual(self.reg.get_shape("t", "1.0"), {"type": "object"})
+        self.assertEqual(self.reg.get_shape("t", "2.0"), {"type": "array"})
+
+
+# ---------------------------------------------------------------- validation
+
+class TestValidation(unittest.TestCase):
+    """Validate, NEVER coerce or repair. additionalProperties:false catches
+    phantom keys (the Bug 1 family); required catches dropped fragments
+    (the Bug 2 family)."""
+
+    def test_phantom_key_rejected(self):
+        import jsonschema
+        schema = {"type": "object", "additionalProperties": False,
+                  "properties": {"a": {"type": "string"}}, "required": ["a"]}
+        v = jsonschema.validators.validator_for(schema)(schema)
+        errors = list(v.iter_errors({"a": "x", "paarent": "y"}))
+        self.assertTrue(errors)
+
+    def test_missing_required_rejected(self):
+        import jsonschema
+        schema = {"type": "object", "required": ["a", "b"]}
+        v = jsonschema.validators.validator_for(schema)(schema)
+        errors = list(v.iter_errors({"a": "x"}))
+        self.assertTrue(errors)
+
+    def test_no_coercion(self):
+        # The validator must not mutate the arguments.
+        import jsonschema
+        schema = {"type": "object", "properties": {"n": {"type": "integer"}}}
+        args = {"n": "5"}  # string, not integer
+        v = jsonschema.validators.validator_for(schema)(schema)
+        before = json.dumps(args, sort_keys=True)
+        list(v.iter_errors(args))
+        self.assertEqual(json.dumps(args, sort_keys=True), before)
+
+
+# ---------------------------------------------------------------- registry file
+
+class TestRegistryFile(unittest.TestCase):
+    """Duplicate keys halt; tight charset; no default branch."""
+
+    def test_duplicate_key_halts(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            f.write('{"a": {"command": ["x"]}, "a": {"command": ["y"]}}')
+            p = f.name
+        try:
+            with self.assertRaises(SystemExit):
+                bridge.load_registry(Path(p))
+        finally:
+            os.unlink(p)
+
+    def test_bad_charset_key_halts(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            f.write('{"bad key!": {"command": ["x"]}}')
+            p = f.name
+        try:
+            with self.assertRaises(SystemExit):
+                bridge.load_registry(Path(p))
+        finally:
+            os.unlink(p)
+
+    def test_valid_registry_loads(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            f.write('{"srv": {"command": ["x"], "expected_version": "1.0"}}')
+            p = f.name
+        try:
+            d = bridge.load_registry(Path(p))
+            self.assertIn("srv", d)
+        finally:
+            os.unlink(p)
+
+
+# ---------------------------------------------------------------- auto-delete
+
+class TestAutoDelete(unittest.TestCase):
+    """Per-tool toggle, fixed schema, literal strict == on the tools list."""
+
+    def test_default_on(self):
+        self.assertTrue(bridge._auto_delete_enabled({"default": True, "tools": []}, "t"))
+
+    def test_explicit_tool_on(self):
+        self.assertTrue(bridge._auto_delete_enabled(
+            {"default": False, "tools": ["md_write"]}, "md_write"))
+
+    def test_explicit_tool_off_by_default(self):
+        self.assertFalse(bridge._auto_delete_enabled(
+            {"default": False, "tools": ["md_write"]}, "other"))
+
+    def test_unknown_key_halts(self):
+        with self.assertRaises(SystemExit):
+            bridge._auto_delete_enabled({"default": True, "bogus": 1}, "t")
+
+    def test_whitespace_tool_name_does_not_match_toggle(self):
+        # Literal strict ==: "md_write " must NOT match the toggle entry.
+        self.assertFalse(bridge._auto_delete_enabled(
+            {"default": False, "tools": ["md_write"]}, "md_write "))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
