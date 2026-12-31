@@ -13,40 +13,93 @@ pip install -e .
 This gives you three commands:
 
 - `mcp-bridge` — the bridge itself (verbs: `ping`, `list`, `call`, `batch`,
-  `generate`)
+  `generate`, plus the management verbs `register`, `register-server`,
+  `clients list`, `servers list`)
 - `mcp-bridge-import` — seeds the allowlist and schema registry for a server
 - `mcp-bridge-generate-shims` — emits best-effort CLI shim templates for a
   server's tools, each paired with its verbatim source schema. Also available
-  as the bridge verb: `mcp-bridge <server> generate --out DIR`
+  as the bridge verb: `mcp-bridge --alias <name> <server> generate --out DIR`
+
+## Where state lives
+
+**The bridge is a tool, like git or python. Its state lives in its own
+central domain, not in the projects it serves.**
+
+All bridge state lives under `~/.mcp-bridge/` (override with the
+`MCP_BRIDGE_HOME` env var):
+
+```
+~/.mcp-bridge/
+  bridge.db                          # clients: alias -> workspace
+  clients/
+    <alias>/
+      servers.db                     # this caller's server definitions
+      wirelogs/<server>.db           # this caller's evidence
+      allowlists/<server>.json       # this caller's gate decisions
+  schema_registry/
+    schema_registry.db               # SHARED: deduped shapes, keyed
+                                     # (server, tool, version)
+```
+
+**A project repo contains only its own source and its shims.** No bridge
+files, no wirelogs, no allowlists — nothing the bridge needs to operate is
+dropped into the project.
+
+The `workspace` path recorded at registration is **informational**: it notes
+where the project source lives, for human reference and for the generator to
+place shims. The bridge reads nothing from it at runtime.
+
+## Getting started
+
+Register yourself as a client, then register the server you want to drive:
+
+```bash
+# One-time: register this project as a client
+mcp-bridge register --alias myproject --workspace F:\Projects\myproject
+
+# Register a server for that client
+mcp-bridge register-server --alias myproject --server uuid_md \
+    --command uuid-md-mcp --expected-version 0.16.0
+
+# Generate the evidence, then seed the allowlist + schemas
+mcp-bridge --alias myproject uuid_md list
+mcp-bridge-import --alias myproject uuid_md
+
+# Now call tools
+mcp-bridge --alias myproject uuid_md call md_list_sections args.json
+```
+
+Inspect what you've registered:
+
+```bash
+mcp-bridge clients list
+mcp-bridge servers list --alias myproject
+```
 
 ## Usage
 
-The bridge resolves its workspace from the **current working directory**: it
-reads `./servers.json` and writes `./wirelogs/`, `./allowlists/`, and
-`./schema_registry/` there. Run it from each project's folder to get per-project
-registries and evidence.
+**`--alias` is required on every server invocation.** There is no CWD
+fallback: register a client, or the bridge halts.
 
 ```bash
 # Check a server is reachable and report its version
-mcp-bridge uuid_md ping
+mcp-bridge --alias myproject uuid_md ping
 
-# List the server's tools (also seeds the evidence import reads)
-mcp-bridge uuid_md list
-
-# Seed the allowlist + schema registry from the logged evidence
-mcp-bridge-import uuid_md
+# List the server's tools (generates the evidence import reads)
+mcp-bridge --alias myproject uuid_md list
 
 # Call a tool. Arguments travel as a JSON file on disk, never inline.
-mcp-bridge uuid_md call md_list_sections scratch/args.json
+mcp-bridge --alias myproject uuid_md call md_list_sections args.json
 
 # Call with a corruption-free result readback (UTF-8 file, not stdout)
-mcp-bridge uuid_md --result-file scratch/result.txt call md_get scratch/args.json
+mcp-bridge --alias myproject uuid_md --result-file result.txt \
+    call md_get args.json
 
 # Batch: ordered steps, aborts at first failure
-mcp-bridge uuid_md batch scratch/ops.json
+mcp-bridge --alias myproject uuid_md batch ops.json
 
-# Generate best-effort CLI shim templates + verbatim schemas (--out required)
-mcp-bridge uuid_md generate --out shims/
+# Generate best-effort CLI shim templates + verbatim schemas
+mcp-bridge --alias myproject uuid_md generate --out shims/
 ```
 
 ### Flags
@@ -56,128 +109,126 @@ mcp-bridge uuid_md generate --out shims/
   batch, each step writes to `PATH.<step>` unless the op carries its own
   `result_file`.
 
+## Recording policy
+
+**Success logging is OFF by default.** The wirelog records failures and
+session structure always; healthy-path events are recorded only when the
+caller's server config enables `success_logging`.
+
+Always recorded:
+- `session_start`, `command`, `spawn`, `initialized` — session structure
+- Every failure: `halt`, `failure_payload`, `schema_validation_failed`,
+  error-outcome `response`, `batch_abort`, `batch_preflight_failed`,
+  anomalies, version warnings
+- `tools_listed` — import evidence, not success logging
+
+Recorded only when `success_logging` is on:
+- `schema_validated`, the `request` pin, ok-outcome `response`, `args_read`,
+  `args_pruned`, `batch_step_start`, `batch_step_ok`, `ping`
+
+The mechanism exists so success logging can be toggled on at will — for a
+run where you want the full record, or to demonstrate a clean streak. The
+default keeps the everyday log small.
+
 ## Adding an MCP server
 
-The bridge is generic by design: adding a new server is a registry entry plus
-an import — never bespoke code.
+The bridge is generic by design: adding a new server is a registration — never
+bespoke code.
 
-**1. Register it.** Add an entry to `servers.json`:
-
-```json
-{
-  "some_server": {
-    "command": ["some-server-mcp"],
-    "expected_version": "1.2.3",
-    "allowlist_path": "allowlists/some_server.json",
-    "schema_registry_path": "schema_registry/some_server.db",
-    "auto_delete": { "default": true, "tools": [] }
-  }
-}
-```
-
-The bridge refuses to run an entry missing `allowlist_path` or
-`schema_registry_path` — "no allowlist" is a decision, not a mode to fall
-into. `expected_version` is the pin; a mismatch is a logged warning, never
-silent. `auto_delete` is a fixed-schema object (`default` bool + `tools` list
-of exact names); unknown keys halt.
-
-**2. Generate the evidence.** Run `list` so the bridge logs the server's
-actual `tools/list` response:
+**1. Register the server** for your client:
 
 ```bash
-mcp-bridge some_server list
+mcp-bridge register-server --alias myproject --server some_server \
+    --command some-server-mcp --expected-version 1.2.3
+```
+
+Server config is **caller-specific by design**: a complex server's spawn
+command can carry project state, so the bridge cannot know which parts are
+portable. Everything about a server belongs to the caller who declared it.
+
+**2. Generate the evidence:**
+
+```bash
+mcp-bridge --alias myproject some_server list
 ```
 
 This spawns the server, completes the handshake, and records a `tools_listed`
-event in `wirelogs/some_server.db` carrying every tool's name **and**
-`inputSchema` verbatim.
+event carrying every tool's name, `inputSchema` verbatim, and the server
+version.
 
-**3. Import the allowlist + schemas.** Seed the gate and the schema store
-from that evidence:
+**3. Import the allowlist + schemas:**
 
 ```bash
-mcp-bridge-import some_server
+mcp-bridge-import --alias myproject some_server
 ```
 
-This reads the `tools_listed` event and writes `allowlists/some_server.json`
-(exact names, verbatim) and `schema_registry/some_server.db` (version-keyed,
-content-deduplicated shapes). Done — the server is callable.
+This writes the allowlist (exact names, verbatim) and registers each tool's
+shape in the shared schema registry under `(server, tool, version)`.
 
 **Verify:**
 
 ```bash
-mcp-bridge some_server ping
-mcp-bridge some_server call some_tool scratch/args.json
+mcp-bridge --alias myproject some_server ping
+mcp-bridge --alias myproject some_server call some_tool args.json
 ```
 
 ### Picking up new tools from an existing server
 
-If a server publishes new tools (a new version, new capabilities), the bridge
-needs no code change. Re-run the import:
-
-```bash
-mcp-bridge uuid_md list          # regenerate evidence against the new version
-mcp-bridge-import uuid_md        # accumulate the new tool's shape
-```
-
-The import **merges and accumulates**: it registers each tool's shape against
-the version it saw, de-duplicates identical shapes, and never overwrites
-existing versions. Old versions' shapes stay on disk as evidence. If you call
-with a version that has no registered shape, the bridge halts — fail-closed,
-never a fallback to a nearest version.
+If a server publishes new tools, re-run steps 2 and 3. The import **merges and
+accumulates**: it registers each tool's shape against the version it saw,
+de-duplicates identical shapes, and never overwrites existing versions. If you
+call with a version that has no registered shape, the bridge halts —
+fail-closed, never a fallback to a nearest version.
 
 ## Generating shim templates
 
-For projects that want per-tool CLI wrappers, the generator emits
-**best-effort templates** — mechanical, correct-but-minimal starting points —
-one per tool, each paired with its verbatim source schema. Two equivalent
-invocations:
+The generator emits **best-effort templates** — mechanical, correct-but-minimal
+starting points — one per tool, each paired with its verbatim source schema.
+Two equivalent invocations:
 
 ```bash
-mcp-bridge uuid_md list                                # refresh evidence
-mcp-bridge uuid_md generate --out shims/               # bridge verb
-mcp-bridge-generate-shims uuid_md --out shims/         # standalone command
+mcp-bridge --alias myproject some_server list          # refresh evidence
+mcp-bridge --alias myproject some_server generate --out shims/   # bridge verb
+mcp-bridge-generate-shims --alias myproject some_server --out shims/
 ```
 
-Both dispatch to the same generator module; the bridge verb does not spawn a
-server (it reads the wirelog's `tools_listed` evidence directly).
-
-`--out` has **no default**: shims are written only where you point them, so
-multiple projects drive to their own locations. The output is:
+`--alias` and `--out` are both **required** — no defaults. Shims are written
+only where you point them. The output is:
 
 ```
 shims/
-  bridge_call.py            shared wrapper that invokes the bridge
+  bridge_call.py            shared wrapper carrying the ALIAS
   <tool>.py                 best-effort CLI shim template per tool
   <tool>.schema.json        the tool's inputSchema, verbatim
 ```
 
-The generated shims are derived from the bridge's own logged `tools_listed`
-evidence — the server's actual words, not a re-implementation. Each template
-maps required properties to positional argv slots and optional properties to
-`--kebab-case` flags with type coercion.
+**The shims are portable by identity, not location.** Each carries the caller's
+`ALIAS` and invokes `mcp-bridge --alias <alias> ...` with no cwd override, so
+the bridge resolves its own state from the central registry. Generating shims
+in one project and consuming them from another works correctly — the alias,
+not a baked path, determines which client's state is used.
 
 **They are templates, not finished tools.** They deliberately omit batching
 and content-file ergonomics, which are convenience decisions the schema does
 not state. Adapt them as needed. The `.schema.json` beside each shim is the
-authoritative contract — it is the durable reference that outlives the bridge,
-useful for anyone adapting the tooling to a different transport or a future
-harness with native MCP support.
+authoritative contract — the durable reference that outlives the bridge.
 
 ## Instructions for an AI assistant
 
 If you are an AI working in a project that uses mcp-bridge, this is your
 briefing:
 
-**Workspace.** Run the bridge from this project's folder. It reads
-`./servers.json` and writes `./wirelogs/`, `./allowlists/`, and
-`./schema_registry/` here — this project gets its own registry and evidence,
-isolated from other projects.
+**Registration is per-project.** The bridge needs no files in your repo.
+Register your project as a client once, then register the servers you drive.
+
+**`--alias` is mandatory.** Every invocation carries it. There is no CWD
+fallback — if the alias is missing or unknown, the bridge halts. Do not try to
+work around it.
 
 **Calling a tool.** Write the arguments to a JSON file, then:
 
 ```bash
-mcp-bridge <server> call <tool> <args_file.json>
+mcp-bridge --alias <alias> <server> call <tool> <args_file.json>
 ```
 
 Never put arguments on the command line. Arguments travel as files on disk,
@@ -187,7 +238,7 @@ never through shell quoting.
 back from that file:
 
 ```bash
-mcp-bridge <server> --result-file <path> call <tool> <args_file.json>
+mcp-bridge --alias <alias> <server> --result-file <path> call <tool> <args_file.json>
 ```
 
 The result is written as UTF-8 to the file, immune to shell/codepage
@@ -195,18 +246,15 @@ mangling. Stdout is best-effort; the file and the wirelog are the witnesses.
 (For projects with non-ASCII content — literary corpora, accented text, CJK —
 this is the path. Do not trust stdout decoding.)
 
-**Batch.** `mcp-bridge <server> batch <ops_file.json>` runs ordered steps and
-aborts at the first failure. Remaining steps are recorded as not-run.
+**Batch.** `mcp-bridge --alias <alias> <server> batch <ops_file.json>` runs
+ordered steps and aborts at the first failure. A pre-flight pass catches
+structural mistakes in the ops file before the server spawns, reporting all
+problems at once.
 
-**If a call fails.** The wirelog (`wirelogs/<server>.db`) and the args file
-are your witnesses. Do not trust your own recall of what was sent — the
-wirelog and the disk are the ground truth. A failed emission keeps its full
-payload in the wirelog and its args file on disk; a healthy emission is
-pin-only (SHA-512) and its args file is pruned.
-
-To diagnose a failure, query the **`forensics_failures`** view — one row per
-failed emission, denormalized so you don't have to join the events table by
-hand:
+**If a call fails.** The wirelog and the args file are your witnesses. Do not
+trust your own recall of what was sent. A failed emission keeps its full
+payload in the wirelog and its args file on disk. Query the
+**`forensics_failures`** view for one-row-per-failure diagnosis:
 
 ```sql
 SELECT failure_seq, tool, delivered_payload, halt_code, halt_message
@@ -214,48 +262,45 @@ FROM forensics_failures
 ORDER BY failure_seq DESC;
 ```
 
-Each row gives you the addressable failure row (`failure_seq`), the full
-malformed arguments (`delivered_payload`), the validation errors or failure
-reason (`failure_detail`), and the halt that followed (`halt_seq`,
-`halt_code`, `halt_message`). The halt row carries `detail.failure_seq`
-pointing back at the payload row, and the view exposes it as
-`halt_points_at`, so the link is bidirectional. Healthy emissions are
-deliberately absent — they are pin-only, so there is no payload to diagnose.
+The wirelog lives at `~/.mcp-bridge/clients/<alias>/wirelogs/<server>.db`.
 
-**Adding a server.** Add an entry to `servers.json`, then:
+**Success logging is off by default.** A clean call leaves no healthy-path
+record — only session structure. That is intentional. If you need the full
+record for a run, `success_logging` is a per-server toggle.
 
-```bash
-mcp-bridge <server> list
-mcp-bridge-import <server>
-```
+**Adding a server.** `mcp-bridge register-server --alias <alias> --server
+<name> --command <cmd>`, then `list` and `mcp-bridge-import`.
 
-**Picking up new tools.** Re-run those two commands. The bridge never needs
-code changes — it is generic by design.
-
-**The gates are strict.** Tool names are matched with literal strict `==`;
-`"md_write "` is not `"md_write"`. If a call halts on a name, the name is
-wrong — do not "fix" it by normalizing. The halt names the exact offending
-value and may offer a report-only near-miss hint.
+**The gates are strict.** Alias, server name, and tool name are matched with
+literal strict `==`; `"md_write "` is not `"md_write"`. If a call halts on a
+name, the name is wrong — do not "fix" it by normalizing. The halt names the
+exact offending value and may offer a report-only near-miss hint.
 
 ## Design
 
-- **Registry-gated.** `servers.json` maps server names to spawn commands.
-  Unknown name = loud halt. Duplicate keys = halt. No default branch.
-- **Literal strict `==` gates.** Server name, tool name, verb — exact strings,
-  no normalizing. A tool name is an address point; `"md_write "` is not
-  `"md_write"`. Near-miss hints are report-only.
+- **Bridge-central state.** The bridge is a tool; its state lives in its own
+  domain (`~/.mcp-bridge/`), keyed by `--alias`. Project repos hold only their
+  own source and shims.
+- **Alias-gated.** `--alias` is required on every invocation. Unknown alias or
+  server = loud halt. No CWD fallback.
+- **Literal strict `==` gates.** Alias, server name, tool name, verb — exact
+  strings, no normalizing. A tool name is an address point. Near-miss hints
+  are report-only.
 - **Schema-validated.** Arguments are checked against the server's own
-  published `inputSchema`, cached per (tool, version) in a content-deduplicated
-  store. Validate, never coerce or repair.
-- **Fail-closed.** Unknown server, unknown tool, malformed args, unregistered
-  version, dangling pointer — all halt loudly, naming the exact value.
+  published `inputSchema`, from a shared registry keyed `(server, tool,
+  version)`. Validate, never coerce or repair.
+- **Fail-closed.** Unknown alias, unknown server, unknown tool, malformed
+  args, unregistered version, dangling pointer — all halt loudly, naming the
+  exact value.
 - **Evidence-first.** The wirelog (SQLite, SHA-512 hash-chained) opens and
   commits `session_start` before the server is spawned.
-- **Linked failures.** A failed emission writes two rows: the failure row
-  holding the full malformed payload, and the halt row whose `detail.failure_seq`
-  points back at it. The `forensics_failures` view denormalizes the join so one
-  query returns everything needed to diagnose a bad packet.
-- **Arguments as files.** Arguments travel as JSON files on disk, never through
-  shell quoting. Results can be read back from a UTF-8 file via `--result-file`.
+- **Success logging off by default.** Healthy-path events are not recorded
+  unless toggled. Failures and session structure always are.
+- **Linked failures.** A failed emission writes a failure row holding the full
+  payload, plus a halt row whose `detail.failure_seq` points back at it. The
+  `forensics_failures` view denormalizes the join.
+- **Arguments as files.** Arguments travel as JSON files on disk, never
+  through shell quoting. Results can be read back from a UTF-8 file via
+  `--result-file`.
 
 See `AGENTS.md` for the full design record and standing rules.
