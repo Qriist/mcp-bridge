@@ -68,6 +68,18 @@ WORKSPACE = Path.cwd()
 # The one hash algorithm for this project: SHA-512, everywhere.
 # (Imported from wirelog so there is exactly one place it is chosen.)
 
+
+class HaltWithFailure(SystemExit):
+    """Raised when a call fails AND the wirelog row holding the full
+    payload has already been recorded. Carries that row's seq so the
+    caller's halt() can point at it. Subclasses SystemExit so existing
+    `except SystemExit` handlers still catch it."""
+
+    def __init__(self, failure_seq: int):
+        super().__init__(2)
+        self.failure_seq = failure_seq
+
+
 # Registry/allowlist key charset: exact, tight. A key outside this halts.
 _KEY_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 
@@ -79,11 +91,21 @@ DEFAULT_TIMEOUT = 120.0
 
 # ---------------------------------------------------------------- fail
 
-def halt(wire: Optional[Wirelog], code: str, message: str) -> None:
-    """Fail loud. Record the halt in the wirelog if it is open, then raise."""
+def halt(wire: Optional[Wirelog], code: str, message: str,
+         failure_seq: Optional[int] = None) -> None:
+    """Fail loud. Record the halt in the wirelog if it is open, then raise.
+
+    `failure_seq`: the seq of the event row that recorded the malformed
+    payload (e.g. schema_validation_failed, failure_payload). When given,
+    the halt row carries a pointer to it, so forensics can jump from the
+    halt straight to the row holding the full payload.
+    """
     if wire is not None:
         try:
-            wire.event("halt", outcome=code, detail={"message": message})
+            detail: dict[str, Any] = {"message": message}
+            if failure_seq is not None:
+                detail["failure_seq"] = failure_seq
+            wire.event("halt", outcome=code, detail=detail)
         except Exception:
             pass
     print(f"mcp-bridge: HALT — {code}: {message}", file=sys.stderr)
@@ -262,14 +284,18 @@ class McpClient:
             halt(self.wire, "tools_list_error", f"tools/list error: {resp['error']}")
         return resp.get("result", {}).get("tools", [])
 
-    def call_tool(self, name: str, arguments: dict) -> tuple[bool, Any]:
-        """Returns (is_error, result). Records request/response in the
-        wirelog. Does NOT decide success — the caller judges.
+    def call_tool(self, name: str, arguments: dict) -> tuple[bool, Any, Optional[int]]:
+        """Returns (is_error, result, failure_seq). Records request/response
+        in the wirelog. Does NOT decide success — the caller judges.
 
         Reading B: the request event is PIN-ONLY (payload_sha512, no
         payload). The full payload is recorded only if this emission
         FAILS (rpc_error, isError, or timeout), via failure_payload.
         A healthy emission leaves no payload in the log.
+
+        `failure_seq` is the seq of the wirelog row holding the full
+        payload when the emission failed, else None. The caller passes it
+        to halt() so the halt row points at the payload row.
         """
         rid = self._next_rid()
         args_sha = sha512_of(arguments)
@@ -281,33 +307,36 @@ class McpClient:
             resp = self._await(rid, f"tools/call {name}")
         except SystemExit:
             # Timeout or write failure: record the payload before it halts.
-            self._record_failure_payload(name, arguments, args_sha, rid,
-                                         "timeout_or_write_failure")
-            raise
+            failure_seq = self._record_failure_payload(
+                name, arguments, args_sha, rid, "timeout_or_write_failure")
+            raise HaltWithFailure(failure_seq)
         if "error" in resp:
-            self._record_failure_payload(name, arguments, args_sha, rid,
-                                         "rpc_error")
+            failure_seq = self._record_failure_payload(
+                name, arguments, args_sha, rid, "rpc_error")
             self.wire.event("response", tool=name, outcome="rpc_error",
                             detail={"id": rid, "error": resp["error"]})
-            return True, resp["error"]
+            return True, resp["error"], failure_seq
         result = resp.get("result", {})
         is_error = bool(result.get("isError", False))
         content = result.get("content", [])
+        failure_seq = None
         if is_error:
-            self._record_failure_payload(name, arguments, args_sha, rid,
-                                         "isError")
+            failure_seq = self._record_failure_payload(
+                name, arguments, args_sha, rid, "isError")
         self.wire.event("response", tool=name,
                         outcome="error" if is_error else "ok",
                         detail={"id": rid, "isError": is_error,
                                 "content": content})
-        return is_error, content
+        return is_error, content, failure_seq
 
     def _record_failure_payload(self, name: str, arguments: dict,
-                                args_sha: str, rid: int, reason: str) -> None:
-        """Reading B: a FAILED emission records its full payload."""
-        self.wire.event("failure_payload", tool=name, outcome="fail",
-                        payload=arguments, payload_sha512=args_sha,
-                        detail={"id": rid, "reason": reason})
+                                args_sha: str, rid: int, reason: str) -> int:
+        """Reading B: a FAILED emission records its full payload. Returns
+        the seq of the row that holds it, so the caller can point the halt
+        at it."""
+        return self.wire.event("failure_payload", tool=name, outcome="fail",
+                               payload=arguments, payload_sha512=args_sha,
+                               detail={"id": rid, "reason": reason})
 
     def close(self) -> None:
         """Terminate the server process cleanly."""
@@ -386,16 +415,18 @@ def validate_arguments(wire: Wirelog, registry: SchemaRegistry,
     errors = sorted(validator.iter_errors(arguments), key=lambda e: e.path)
     if errors:
         # Record the FULL payload — this is a failed emission (Reading B).
-        wire.event("schema_validation_failed", tool=tool, outcome="fail",
-                   payload=arguments,
-                   payload_sha512=sha512_of(arguments),
-                   detail={"errors": [
-                       {"path": list(e.path), "message": e.message}
-                       for e in errors[:20]]})
+        failure_seq = wire.event("schema_validation_failed", tool=tool,
+                                 outcome="fail",
+                                 payload=arguments,
+                                 payload_sha512=sha512_of(arguments),
+                                 detail={"errors": [
+                                     {"path": list(e.path), "message": e.message}
+                                     for e in errors[:20]]})
         halt(wire, "schema_validation_failed",
              f"arguments for {tool!r} violate the published schema: "
              + "; ".join(f"{'/'.join(map(str, e.path)) or '<root>'}: {e.message}"
-                         for e in errors[:5]))
+                         for e in errors[:5]),
+             failure_seq=failure_seq)
     wire.event("schema_validated", tool=tool, outcome="ok",
                detail={"version": version, "shape_sha512": shape_sha})
 
@@ -459,7 +490,13 @@ def cmd_call(client: McpClient, wire: Wirelog, server: str,
     validate_arguments(wire, registry, tool, client.server_version, args)
 
     # Call.
-    is_error, content = client.call_tool(tool, args)
+    try:
+        is_error, content, failure_seq = client.call_tool(tool, args)
+    except HaltWithFailure as hwf:
+        # Timeout/write failure: payload row already recorded; point halt at it.
+        halt(wire, "call_failed",
+             f"call to {tool!r} failed before a response (timeout or write error)",
+             failure_seq=hwf.failure_seq)
 
     # Judge success: bridge validation clean AND endpoint clean.
     bridge_clean = True  # we got here, so validation passed
@@ -469,7 +506,8 @@ def cmd_call(client: McpClient, wire: Wirelog, server: str,
     if not success:
         # Failed emission: full payload already recorded by call_tool.
         halt(wire, "call_failed",
-             f"call to {tool!r} returned error: {content}")
+             f"call to {tool!r} returned error: {content}",
+             failure_seq=failure_seq)
 
     # Success. Prune the args file if auto-delete is on for this tool.
     if _auto_delete_enabled(auto_delete, tool):
@@ -592,20 +630,33 @@ def cmd_batch(client: McpClient, wire: Wirelog, server: str,
         except SystemExit:
             # The step was ATTEMPTED (args read, validation attempted) but
             # the call never happened. not_run = steps never attempted.
+            # validate_arguments already recorded the failure row AND pointed
+            # its halt at it; this abort records the batch-level context.
             wire.event("batch_abort", outcome="schema_failed", tool=tool,
                        detail={"step": i,
                                "not_run": [j for j in range(i + 1, total)]})
             raise
 
-        is_error, content = client.call_tool(tool, args)
+        try:
+            is_error, content, failure_seq = client.call_tool(tool, args)
+        except HaltWithFailure as hwf:
+            all_clean = False
+            wire.event("batch_abort", outcome="call_failed", tool=tool,
+                       detail={"step": i, "failure_seq": hwf.failure_seq,
+                               "not_run": [j for j in range(i + 1, total)]})
+            halt(wire, "batch_call_failed",
+                 f"batch step {i} ({tool}) failed before a response",
+                 failure_seq=hwf.failure_seq)
         if is_error:
             all_clean = False
             # The call WAS made and failed. not_run = steps never attempted.
             wire.event("batch_abort", outcome="call_failed", tool=tool,
                        detail={"step": i, "error": str(content),
+                               "failure_seq": failure_seq,
                                "not_run": [j for j in range(i + 1, total)]})
             halt(wire, "batch_call_failed",
-                 f"batch step {i} ({tool}) returned isError: {content}")
+                 f"batch step {i} ({tool}) returned isError: {content}",
+                 failure_seq=failure_seq)
 
         wire.event("batch_step_ok", tool=tool, outcome="ok",
                    detail={"step": i, "total": total})

@@ -295,5 +295,78 @@ class TestAutoDelete(unittest.TestCase):
             {"default": False, "tools": ["md_write"]}, "md_write "))
 
 
+# ---------------------------------------------------------------- failure linkage
+
+class TestFailureLinkage(unittest.TestCase):
+    """A failed emission's halt row points at the row holding the full
+    payload, and the forensics view denormalizes both into one query."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.db = Path(self.tmp) / "w.db"
+
+    def test_halt_carries_failure_seq(self):
+        w = Wirelog(self.db, "srv", "sess-1")
+        try:
+            # Record a failure row, then a halt pointing at it.
+            failure_seq = w.event("schema_validation_failed", tool="t",
+                                  outcome="fail", payload={"bad": 1})
+            w.event("halt", outcome="schema_validation_failed",
+                    detail={"message": "boom", "failure_seq": failure_seq})
+            halt_row = w._conn.execute(
+                "SELECT detail FROM events WHERE kind='halt'").fetchone()
+            import json as _json
+            self.assertEqual(_json.loads(halt_row[0])["failure_seq"], failure_seq)
+        finally:
+            w.close()
+
+    def test_forensics_view_joins_failure_and_halt(self):
+        w = Wirelog(self.db, "srv", "sess-1")
+        try:
+            failure_seq = w.event("failure_payload", tool="t", outcome="fail",
+                                  payload={"x": 1})
+            w.event("halt", outcome="call_failed",
+                    detail={"message": "bad", "failure_seq": failure_seq})
+            row = w._conn.execute(
+                "SELECT delivered_payload, halt_code, halt_points_at "
+                "FROM forensics_failures WHERE failure_seq=?",
+                (failure_seq,)).fetchone()
+            self.assertIsNotNone(row)
+            self.assertEqual(row[0], '{"x":1}')
+            self.assertEqual(row[1], "call_failed")
+            self.assertEqual(row[2], failure_seq)
+        finally:
+            w.close()
+
+    def test_forensics_view_excludes_healthy_emissions(self):
+        # Healthy emissions are pin-only (Reading B) — no payload row, so
+        # they must not appear in the forensics view.
+        w = Wirelog(self.db, "srv", "sess-1")
+        try:
+            w.event("request", tool="t", payload=None,
+                    payload_sha512=sha512_of({"ok": 1}))
+            w.event("response", tool="t", outcome="ok")
+            n = w._conn.execute(
+                "SELECT COUNT(*) FROM forensics_failures").fetchone()[0]
+            self.assertEqual(n, 0)
+        finally:
+            w.close()
+
+    def test_unlinked_failure_still_appears(self):
+        # A failure with no linked halt still appears (LEFT JOIN), with
+        # null halt columns — the failure is not hidden by a missing link.
+        w = Wirelog(self.db, "srv", "sess-1")
+        try:
+            failure_seq = w.event("schema_validation_failed", tool="t",
+                                  outcome="fail", payload={"bad": 1})
+            row = w._conn.execute(
+                "SELECT halt_code FROM forensics_failures WHERE failure_seq=?",
+                (failure_seq,)).fetchone()
+            self.assertIsNotNone(row)
+            self.assertIsNone(row[0])
+        finally:
+            w.close()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

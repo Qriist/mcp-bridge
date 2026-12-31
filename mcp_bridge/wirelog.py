@@ -47,6 +47,34 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE INDEX IF NOT EXISTS idx_events_server ON events(server);
 CREATE INDEX IF NOT EXISTS idx_events_kind   ON events(kind);
 CREATE INDEX IF NOT EXISTS idx_events_tool   ON events(tool);
+
+-- Forensics view: denormalized, one row per FAILED emission. Joins the
+-- failure row (schema_validation_failed / failure_payload) with the halt
+-- row that points at it (via detail->>'$.failure_seq'), so forensics can
+-- query a single table for everything needed to diagnose a bad packet:
+-- what was delivered (payload), what rule it broke (errors), why the
+-- bridge halted (halt message + code), and the addressable row pointers
+-- for both. Healthy emissions are NOT in this view — they are pin-only
+-- by design (Reading B), so there is no payload to diagnose.
+CREATE VIEW IF NOT EXISTS forensics_failures AS
+SELECT
+    f.seq             AS failure_seq,
+    f.ts              AS failure_ts,
+    f.session_id      AS session_id,
+    f.server          AS server,
+    f.tool            AS tool,
+    f.payload         AS delivered_payload,
+    f.payload_sha512  AS payload_sha512,
+    f.detail          AS failure_detail,
+    h.seq             AS halt_seq,
+    h.outcome         AS halt_code,
+    json_extract(h.detail, '$.message')   AS halt_message,
+    json_extract(h.detail, '$.failure_seq') AS halt_points_at
+FROM events f
+LEFT JOIN events h
+    ON h.kind = 'halt'
+    AND json_extract(h.detail, '$.failure_seq') = f.seq
+WHERE f.kind IN ('schema_validation_failed', 'failure_payload');
 """
 
 
