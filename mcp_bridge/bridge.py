@@ -84,7 +84,9 @@ class HaltWithFailure(SystemExit):
 _KEY_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 
 # Verb whitelist: exact strings. No abbreviations, no case folding.
-VERBS = {"ping", "list", "call", "batch"}
+# `generate` dispatches to the sibling generator module (mcp_bridge.generate_shims)
+# rather than writing code inline — the bridge stays free of generation logic.
+VERBS = {"ping", "list", "call", "batch", "generate"}
 
 DEFAULT_TIMEOUT = 120.0
 
@@ -883,6 +885,33 @@ def main(argv: list[str]) -> None:
             halt(wire, "usage", "batch <ops_file.json>")
         assert allowlist is not None
         preflight_validate_batch(wire, rest[1], allowlist)
+
+    # `generate` dispatches to the sibling generator module. It reads the
+    # wirelog's tools_listed evidence — no server connection needed. Dispatch
+    # here, before spawn, so the bridge never launches a server for it.
+    if verb == "generate":
+        from mcp_bridge.generate_shims import generate as _generate
+        if len(rest) < 2:
+            halt(wire, "usage",
+                 "generate --out DIR  (--out is required; no default)")
+        # Parse --out from the remaining args.
+        out_dir: Optional[Path] = None
+        gen_args = rest[1:]
+        if "--out" in gen_args:
+            idx = gen_args.index("--out")
+            if idx + 1 >= len(gen_args):
+                halt(wire, "usage", "--out requires a value")
+            out_dir = Path(gen_args[idx + 1])
+        else:
+            halt(wire, "usage",
+                 "generate requires --out DIR (no default; shims are written "
+                 "only where you point them)")
+        written = _generate(server_name, out_dir)
+        print(f"generate: wrote {len(written)} file(s) to {out_dir}")
+        for w in written:
+            print(f"  {w}")
+        wire.close()
+        return
 
     # Spawn + handshake.
     client = McpClient(wire, cmd, timeout)
