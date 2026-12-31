@@ -12,10 +12,12 @@ pip install -e .
 
 This gives you three commands:
 
-- `mcp-bridge` — the bridge itself
+- `mcp-bridge` — the bridge itself (verbs: `ping`, `list`, `call`, `batch`,
+  `generate`)
 - `mcp-bridge-import` — seeds the allowlist and schema registry for a server
 - `mcp-bridge-generate-shims` — emits best-effort CLI shim templates for a
-  server's tools, each paired with its verbatim source schema
+  server's tools, each paired with its verbatim source schema. Also available
+  as the bridge verb: `mcp-bridge <server> generate --out DIR`
 
 ## Usage
 
@@ -42,6 +44,9 @@ mcp-bridge uuid_md --result-file scratch/result.txt call md_get scratch/args.jso
 
 # Batch: ordered steps, aborts at first failure
 mcp-bridge uuid_md batch scratch/ops.json
+
+# Generate best-effort CLI shim templates + verbatim schemas (--out required)
+mcp-bridge uuid_md generate --out shims/
 ```
 
 ### Flags
@@ -123,14 +128,19 @@ never a fallback to a nearest version.
 
 ## Generating shim templates
 
-For projects that want per-tool CLI wrappers, `mcp-bridge-generate-shims`
-emits **best-effort templates** — mechanical, correct-but-minimal starting
-points — one per tool, each paired with its verbatim source schema:
+For projects that want per-tool CLI wrappers, the generator emits
+**best-effort templates** — mechanical, correct-but-minimal starting points —
+one per tool, each paired with its verbatim source schema. Two equivalent
+invocations:
 
 ```bash
 mcp-bridge uuid_md list                                # refresh evidence
-mcp-bridge-generate-shims uuid_md --out shims/         # --out is REQUIRED
+mcp-bridge uuid_md generate --out shims/               # bridge verb
+mcp-bridge-generate-shims uuid_md --out shims/         # standalone command
 ```
+
+Both dispatch to the same generator module; the bridge verb does not spawn a
+server (it reads the wirelog's `tools_listed` evidence directly).
 
 `--out` has **no default**: shims are written only where you point them, so
 multiple projects drive to their own locations. The output is:
