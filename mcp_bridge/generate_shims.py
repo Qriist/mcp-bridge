@@ -200,6 +200,12 @@ the bridge resolves its own state from the central registry. Generating these
 shims in one project and consuming them from another works correctly — the
 alias, not a baked path, determines which client's state is used.
 
+It also passes --require-emit-payload: a fail-fast ASSERTION, not a path. The
+emit-payload policy lives in the alias's central registration; the flag makes
+the bridge verify that registration is satisfiable AT STARTUP, before any work
+happens — so a broken evidence channel is discovered immediately, not at the
+moment a failure artifact was needed.
+
 All generated shims in this folder use this module internally.
 """
 
@@ -230,6 +236,7 @@ def call(tool: str, args: dict, timeout: int = 120) -> tuple[bool, str]:
         sys.executable, "-m", "mcp_bridge",
         "--alias", ALIAS,
         SERVER,
+        "--require-emit-payload",
         "--result-file", str(result_path),
         "call", tool, str(args_path),
     ]
@@ -290,7 +297,30 @@ def generate(alias: str, server: str, out_dir: Path) -> list[str]:
     The generated shims carry the ALIAS (identity), not a path (location), so
     they are portable across workspaces. --out is where the caller points them;
     there is no default.
+
+    HARD-REJECT if the alias has no valid emit-payload registration: every
+    generated shim passes --require-emit-payload, which fails fast at startup
+    if the registration is broken. Generating shims whose evidence channel is
+    known-broken would be shipping a tool that cannot provide forensics.
     """
+    from mcp_bridge.central_db import client_emit_payload_dir
+
+    # Fail-fast: the emit-payload registration must be satisfiable BEFORE
+    # any shims are generated, because every shim asserts it at startup.
+    try:
+        emit_dir = client_emit_payload_dir(alias)
+    except ValueError as e:
+        raise SystemExit(
+            f"generate_shims: HALT — cannot generate shims for alias "
+            f"{alias!r}:\n  {e}\n"
+            f"\n  WHY: this is a forensics tool. Every generated shim passes"
+            f" --require-emit-payload, which the bridge verifies at STARTUP."
+            f" Generating shims without a satisfiable emit-payload"
+            f" registration would ship a tool whose evidence channel is"
+            f" known-broken — it would halt on every call.\n"
+            f"\n  FIX: register an emit-payload directory (it must already"
+            f" exist inside the workspace), then generate again:")
+
     evidence = latest_tools_listed(alias, server)
     tools = evidence.get("tools", [])
     if not tools:
@@ -376,8 +406,26 @@ def cli() -> None:
             " --out DIR")
     server = rest[0]
 
+    # Verify the emit-payload registration BEFORE generating, so the failure
+    # (if any) names the reason and the fix before any files are written.
+    from mcp_bridge.central_db import client_emit_payload_dir
+    try:
+        emit_dir = client_emit_payload_dir(alias)
+    except ValueError as e:
+        raise SystemExit(
+            f"generate_shims: HALT — cannot generate shims for alias "
+            f"{alias!r}:\n  {e}\n"
+            f"\n  WHY: this is a forensics tool. Every generated shim passes"
+            f" --require-emit-payload, which the bridge verifies at STARTUP."
+            f" Generating shims without a satisfiable emit-payload"
+            f" registration would ship a tool whose evidence channel is"
+            f" known-broken — it would halt on every call.\n"
+            f"\n  FIX: register an emit-payload directory (it must already"
+            f" exist inside the workspace), then generate again:")
+
     written = generate(alias, server, out_dir)
     print(f"generate_shims: wrote {len(written)} file(s) to {out_dir}")
+    print(f"  emit-payload verified: {emit_dir}")
     for w in written:
         print(f"  {w}")
 

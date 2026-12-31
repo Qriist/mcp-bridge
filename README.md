@@ -18,7 +18,8 @@ This gives you three commands:
 - `mcp-bridge-import` — seeds the allowlist and schema registry for a server
 - `mcp-bridge-generate-shims` — emits best-effort CLI shim templates for a
   server's tools, each paired with its verbatim source schema. Also available
-  as the bridge verb: `mcp-bridge --alias <name> <server> generate --out DIR`
+  as the bridge verb: `mcp-bridge --alias <name> <server> generate --out DIR`.
+  Hard-rejects unless the alias has a valid `--emit-payload` registration.
 
 ## Where state lives
 
@@ -68,6 +69,34 @@ mcp-bridge-import --alias myproject uuid_md
 # Now call tools
 mcp-bridge --alias myproject uuid_md call md_list_sections args.json
 ```
+
+### Emit-payload: failed-emission evidence files
+
+A client can register a directory — inside its workspace — where every
+**failed emission's** full payload is written:
+
+```bash
+mkdir payloads                       # the bridge never creates it
+mcp-bridge register --alias myproject --workspace F:\Projects\myproject \
+    --emit-payload payloads
+```
+
+On any call failure, the delivered arguments are written verbatim to
+`payloads/<TIMESTAMP>_<SERVER>_<TOOL>_<SEQ>.json`, where `<SEQ>` is the
+wirelog row that recorded the same payload — the filename links straight back
+to the evidence. Successes write nothing (Reading B: healthy emissions are
+pin-only). Batch pre-flight failures are excluded (nothing was delivered).
+
+Emission failure is an anomaly, never fatal: the wirelog already holds the
+payload, so a failed file write does not turn a halted run into a crash.
+
+Generated shims pass `--require-emit-payload`, a **fail-fast assertion**: the
+bridge verifies the registration is satisfiable at startup, before any work —
+so a broken evidence channel is discovered immediately, not at the moment a
+failure artifact was needed. `mcp-bridge-generate-shims` hard-rejects if the
+registration is missing or invalid, because shipping shims whose evidence
+channel is known-broken would be shipping a tool that cannot provide
+forensics.
 
 Inspect what you've registered:
 

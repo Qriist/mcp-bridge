@@ -452,10 +452,23 @@ class TestGenerateShims(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.out = Path(self.tmp) / "shims"
+        # The workspace: a temp dir containing a payloads/ dir (the
+        # emit-payload target must ALREADY exist; the bridge never creates it).
+        self.workspace = Path(self.tmp) / "workspace"
+        (self.workspace / "payloads").mkdir(parents=True)
         # Point MCP_BRIDGE_HOME at a temp dir so the generator reads evidence
         # from an isolated central domain, not the real ~/.mcp-bridge/.
         self._orig_home = os.environ.get("MCP_BRIDGE_HOME")
         os.environ["MCP_BRIDGE_HOME"] = self.tmp
+        # Register the client WITH an emit-payload directory, so generation
+        # is not hard-rejected.
+        from mcp_bridge.central_db import CentralDB
+        db = CentralDB()
+        try:
+            db.register_client(self.ALIAS, str(self.workspace),
+                               emit_payload_path="payloads")
+        finally:
+            db.close()
 
     def tearDown(self):
         if self._orig_home is None:
@@ -935,6 +948,131 @@ class TestDeregister(unittest.TestCase):
             db.close()
         with self.assertRaises(SystemExit):
             bridge.cmd_deregister(["--alias", "alice "])
+
+
+# ---------------------------------------------------------------- emit-payload
+
+class TestEmitPayload(unittest.TestCase):
+    """--emit-payload registration and failed-emission payload files.
+
+    The registration is the policy: a registered, existing, workspace-inside
+    directory means failed emissions write their verbatim payload there.
+    The bridge never CREATES the directory. Emit failure is an anomaly,
+    never fatal.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self._orig_home = os.environ.get("MCP_BRIDGE_HOME")
+        os.environ["MCP_BRIDGE_HOME"] = self.tmp
+        self.workspace = Path(self.tmp) / "workspace"
+        (self.workspace / "payloads").mkdir(parents=True)
+
+    def tearDown(self):
+        if self._orig_home is None:
+            os.environ.pop("MCP_BRIDGE_HOME", None)
+        else:
+            os.environ["MCP_BRIDGE_HOME"] = self._orig_home
+
+    def _register(self, alias: str, emit: str | None = "payloads") -> None:
+        from mcp_bridge.central_db import CentralDB
+        db = CentralDB()
+        try:
+            db.register_client(alias, str(self.workspace),
+                               emit_payload_path=emit)
+        finally:
+            db.close()
+
+    def test_resolver_returns_registered_dir(self):
+        from mcp_bridge.central_db import client_emit_payload_dir
+        self._register("alice")
+        d = client_emit_payload_dir("alice")
+        self.assertEqual(d, (self.workspace / "payloads").resolve())
+
+    def test_resolver_rejects_unregistered(self):
+        from mcp_bridge.central_db import client_emit_payload_dir
+        with self.assertRaises(ValueError) as ctx:
+            client_emit_payload_dir("nobody")
+        self.assertIn("not registered", str(ctx.exception))
+
+    def test_resolver_rejects_no_path(self):
+        from mcp_bridge.central_db import client_emit_payload_dir
+        self._register("alice", emit=None)
+        with self.assertRaises(ValueError) as ctx:
+            client_emit_payload_dir("alice")
+        self.assertIn("no emit-payload directory registered",
+                      str(ctx.exception))
+
+    def test_resolver_rejects_nonexistent_dir(self):
+        from mcp_bridge.central_db import client_emit_payload_dir
+        # Register a path that does not exist on disk.
+        self._register("alice", emit="ghost")
+        with self.assertRaises(ValueError) as ctx:
+            client_emit_payload_dir("alice")
+        self.assertIn("does not exist", str(ctx.exception))
+        self.assertIn("never creates", str(ctx.exception))
+
+    def test_resolver_rejects_workspace_escape(self):
+        from mcp_bridge.central_db import client_emit_payload_dir
+        # A path that resolves outside the workspace.
+        self._register("alice", emit="../escape")
+        with self.assertRaises(ValueError) as ctx:
+            client_emit_payload_dir("alice")
+        self.assertIn("OUTSIDE the workspace", str(ctx.exception))
+
+    def test_emit_writes_file_on_failure(self):
+        self._register("alice")
+        path = bridge.emit_payload_file("alice", "srv", "md_test", 42,
+                                        {"bad": 1})
+        self.assertIsNotNone(path)
+        self.assertTrue(path.exists())
+        # Filename: <TIMESTAMP>_<SERVER>_<TOOL>_<SEQ>.json
+        self.assertRegex(path.name, r"^\d{8}T\d{6}_srv_md_test_42\.json$")
+        import json as _json
+        self.assertEqual(_json.loads(path.read_text(encoding="utf-8")),
+                         {"bad": 1})
+
+    def test_emit_returns_none_when_unregistered(self):
+        # No registration: emission is simply not active. No error.
+        path = bridge.emit_payload_file("nobody", "srv", "md_test", 1,
+                                        {"x": 1})
+        self.assertIsNone(path)
+
+    def test_emit_filename_links_to_wirelog_seq(self):
+        # The SEQ segment of the filename is the wirelog row that recorded
+        # the payload — the link that makes the file diagnostic.
+        self._register("alice")
+        path = bridge.emit_payload_file("alice", "srv", "t", 99, {"a": 1})
+        self.assertIn("_99.json", path.name)
+
+    def test_require_emit_flag_halts_on_broken_registration(self):
+        # --require-emit-payload with no registration must halt FAST.
+        with self.assertRaises(SystemExit):
+            bridge.main(["mcp-bridge", "--alias", "nobody", "srv", "ping"])
+
+    def test_register_rejects_absolute_emit_path(self):
+        with self.assertRaises(SystemExit):
+            bridge.cmd_register(["--alias", "alice",
+                                 "--workspace", str(self.workspace),
+                                 "--emit-payload", "F:/absolute/nope"])
+
+    def test_register_rejects_nonexistent_emit_dir(self):
+        with self.assertRaises(SystemExit):
+            bridge.cmd_register(["--alias", "alice",
+                                 "--workspace", str(self.workspace),
+                                 "--emit-payload", "ghost"])
+
+    def test_register_accepts_valid_emit_path(self):
+        bridge.cmd_register(["--alias", "alice",
+                             "--workspace", str(self.workspace),
+                             "--emit-payload", "payloads"])
+        from mcp_bridge.central_db import CentralDB
+        db = CentralDB()
+        try:
+            c = db.get_client("alice")
+            self.assertEqual(c["emit_payload_path"], "payloads")
+        finally:
+            db.close()
 
 
 if __name__ == "__main__":

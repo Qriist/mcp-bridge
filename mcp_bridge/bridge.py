@@ -128,9 +128,12 @@ def halt(wire: Optional[Wirelog], code: str, message: str,
 class McpClient:
     """Newline-delimited JSON-RPC 2.0 over the server's stdio."""
 
-    def __init__(self, wire: Wirelog, cmd: list[str], timeout: float):
+    def __init__(self, wire: Wirelog, cmd: list[str], timeout: float,
+                 alias: str = "", server: str = ""):
         self.wire = wire
         self.timeout = timeout
+        self.alias = alias
+        self.server = server
         self._rid = 0
         self._proc: Optional[subprocess.Popen] = None
         self._cv = threading.Condition()
@@ -294,10 +297,17 @@ class McpClient:
                                 args_sha: str, rid: int, reason: str) -> int:
         """Reading B: a FAILED emission records its full payload. Returns
         the seq of the row that holds it, so the caller can point the halt
-        at it."""
-        return self.wire.event("failure_payload", tool=name, outcome="fail",
-                               payload=arguments, payload_sha512=args_sha,
-                               detail={"id": rid, "reason": reason})
+        at it.
+
+        Also writes the payload to the alias's emit-payload directory, if
+        registered. The filename carries the seq, linking the file back to
+        this row. Emission failure is an anomaly, never fatal.
+        """
+        seq = self.wire.event("failure_payload", tool=name, outcome="fail",
+                              payload=arguments, payload_sha512=args_sha,
+                              detail={"id": rid, "reason": reason})
+        emit_payload_file(self.alias, self.server, name, seq, arguments)
+        return seq
 
     def close(self) -> None:
         """Terminate the server process cleanly."""
@@ -354,7 +364,8 @@ def read_args_file(wire: Wirelog, path_str: str, expect: str) -> Any:
 # ---------------------------------------------------------------- validation
 
 def validate_arguments(wire: Wirelog, registry: SchemaRegistry,
-                      tool: str, version: str, arguments: dict) -> None:
+                      tool: str, version: str, arguments: dict,
+                      alias: str = "", server: str = "") -> None:
     """Validate arguments against the server's own published inputSchema.
 
     Validate, NEVER coerce or repair. The bridge may reject arguments; it
@@ -384,6 +395,9 @@ def validate_arguments(wire: Wirelog, registry: SchemaRegistry,
                                  detail={"errors": [
                                      {"path": list(e.path), "message": e.message}
                                      for e in errors[:20]]})
+        # Emit the payload to the alias's emit-payload directory, if
+        # registered. The filename carries the seq, linking file to row.
+        emit_payload_file(alias, server, tool, failure_seq, arguments)
         halt(wire, "schema_validation_failed",
              f"arguments for {tool!r} violate the published schema: "
              + "; ".join(f"{'/'.join(map(str, e.path)) or '<root>'}: {e.message}"
@@ -391,6 +405,52 @@ def validate_arguments(wire: Wirelog, registry: SchemaRegistry,
              failure_seq=failure_seq)
     wire.event("schema_validated", tool=tool, outcome="ok", success=True,
                detail={"version": version, "shape_sha512": shape_sha})
+
+
+# ---------------------------------------------------------------- emit-payload
+
+def _emit_timestamp() -> str:
+    """Filesystem-safe, sortable local timestamp: YYYYMMDDTHHMMSS."""
+    return time.strftime("%Y%m%dT%H%M%S", time.localtime())
+
+
+def emit_payload_file(alias: str, server: str, tool: str, seq: Optional[int],
+                      payload: Any) -> Optional[Path]:
+    """Write a failed emission's full payload to the alias's registered
+    emit-payload directory.
+
+    Filename: <TIMESTAMP>_<SERVER>_<TOOL>_<SEQ>.json — the server segment
+    closes the cross-server seq-collision gap (wirelogs are per
+    (alias, server), so seq restarts at 1 for each), and SEQ links the
+    file straight back to the wirelog row that recorded it.
+
+    Returns the written path, or None if emission is not registered.
+    Emit FAILURE is an anomaly, never a fatal error: the wirelog already
+    holds the payload (Reading B), so a failed file write must not turn a
+    halted run into a crash. Same posture as prune failure.
+    """
+    from mcp_bridge.central_db import client_emit_payload_dir
+
+    try:
+        emit_dir = client_emit_payload_dir(alias)
+    except ValueError:
+        # Not registered (or invalid): emission is simply not active. The
+        # registration is the policy; absence means no file, no error.
+        return None
+
+    stamp = _emit_timestamp()
+    seq_part = str(seq) if seq is not None else "noseq"
+    name = f"{stamp}_{server}_{tool}_{seq_part}.json"
+    path = emit_dir / name
+
+    try:
+        path.write_text(canonical_bytes(payload).decode("utf-8"),
+                        encoding="utf-8")
+        return path
+    except OSError as e:
+        print(f"mcp-bridge: WARNING — could not write emit-payload file "
+              f"{path}: {e}", file=sys.stderr)
+        return None
 
 
 # ---------------------------------------------------------------- pruning
@@ -448,7 +508,8 @@ def cmd_list(client: McpClient, wire: Wirelog, server: str) -> None:
 def cmd_call(client: McpClient, wire: Wirelog, server: str,
              allowlist: list[str], registry: SchemaRegistry,
              auto_delete: dict, tool: str, args_path: str,
-             result_file: Optional[str] = None) -> None:
+             result_file: Optional[str] = None,
+             alias: str = "") -> None:
     # Gate: literal strict ==.
     try:
         check_name(allowlist, tool)
@@ -459,7 +520,8 @@ def cmd_call(client: McpClient, wire: Wirelog, server: str,
     args = read_args_file(wire, args_path, expect="object")
 
     # Validate against the published schema. Validate, never repair.
-    validate_arguments(wire, registry, tool, client.server_version, args)
+    validate_arguments(wire, registry, tool, client.server_version, args,
+                       alias=alias, server=server)
 
     # Call.
     try:
@@ -637,7 +699,8 @@ def preflight_validate_batch(wire: Wirelog, ops_path: str,
 def cmd_batch(client: McpClient, wire: Wirelog, server: str,
               allowlist: list[str], registry: SchemaRegistry,
               auto_delete: dict, ops_path: str,
-              result_file: Optional[str] = None) -> None:
+              result_file: Optional[str] = None,
+              alias: str = "") -> None:
     ops = read_args_file(wire, ops_path, expect="list")
     total = len(ops)
     all_clean = True
@@ -678,7 +741,8 @@ def cmd_batch(client: McpClient, wire: Wirelog, server: str,
                  f"batch step {i} ({tool}) has neither 'args' nor 'args_file'")
 
         try:
-            validate_arguments(wire, registry, tool, client.server_version, args)
+            validate_arguments(wire, registry, tool, client.server_version,
+                               args, alias=alias, server=server)
         except SystemExit:
             # The step was ATTEMPTED (args read, validation attempted) but
             # the call never happened. not_run = steps never attempted.
@@ -766,17 +830,23 @@ def _auto_delete_enabled(auto_delete: dict, tool: str) -> bool:
 
 def cmd_register(args: list[str]) -> None:
     """mcp-bridge register --alias <name> --workspace <path> [--note <text>]
+                           [--emit-payload <relpath>]
 
     One-time client registration. The workspace path is INFORMATIONAL: it
     records where the project source lives, for human reference and for the
     generator to place shims. The bridge reads nothing from it at runtime —
     all bridge state lives in its own central domain.
+
+    --emit-payload registers a workspace-relative directory where failed
+    emissions' full payloads are written. The directory is NOT created by
+    the bridge: it must already exist inside the workspace.
     """
     from mcp_bridge.central_db import CentralDB, ClientExistsError
 
     alias: Optional[str] = None
     workspace: Optional[str] = None
     note: Optional[str] = None
+    emit_payload: Optional[str] = None
 
     i = 0
     while i < len(args):
@@ -786,6 +856,8 @@ def cmd_register(args: list[str]) -> None:
             workspace = args[i + 1]; i += 2
         elif args[i] == "--note" and i + 1 < len(args):
             note = args[i + 1]; i += 2
+        elif args[i] == "--emit-payload" and i + 1 < len(args):
+            emit_payload = args[i + 1]; i += 2
         else:
             halt(None, "usage",
                  f"register: unexpected argument {args[i]!r}")
@@ -803,13 +875,36 @@ def cmd_register(args: list[str]) -> None:
         halt(None, "register_failed",
              f"workspace {workspace!r} is not an existing directory")
 
+    # Validate the emit-payload path: relative, inside the workspace, and
+    # already existing. The bridge never creates it.
+    if emit_payload is not None:
+        rel = Path(emit_payload)
+        if rel.is_absolute():
+            halt(None, "register_failed",
+                 f"--emit-payload must be a workspace-RELATIVE path, got "
+                 f"absolute {emit_payload!r}")
+        resolved = (ws / rel).resolve()
+        try:
+            resolved.relative_to(ws)
+        except ValueError:
+            halt(None, "register_failed",
+                 f"--emit-payload {emit_payload!r} resolves to {resolved},"
+                 f" which is OUTSIDE the workspace {ws}")
+        if not resolved.is_dir():
+            halt(None, "register_failed",
+                 f"--emit-payload directory {resolved} does not exist. The"
+                 f" bridge never creates it — create the directory yourself"
+                 f" (inside the workspace), then register it.")
+
     db = CentralDB()
     try:
         try:
-            db.register_client(alias, str(ws), note)
+            db.register_client(alias, str(ws), note, emit_payload)
         except ClientExistsError as e:
             halt(None, "register_failed", str(e))
         print(f"register: client {alias!r} -> {ws}")
+        if emit_payload:
+            print(f"  emit-payload: {(ws / emit_payload).resolve()}")
         print(f"  next: mcp-bridge register-server --alias {alias} "
               f"--server <name> --command <cmd>")
     finally:
@@ -1099,33 +1194,70 @@ def main(argv: list[str]) -> None:
                  f"usage: mcp-bridge --alias {alias} <server> "
                  "<ping|list|call|batch|generate> [args]")
 
-        server_name = rest_args[0]
+        timeout = DEFAULT_TIMEOUT
+        result_file: Optional[str] = None
+        require_emit = False
+
+        # Operational flags (exact strings, not arguments). They may appear
+        # anywhere in the argument list — generated shims group them between
+        # the server name and the verb, humans may put them elsewhere — so
+        # they are extracted from the whole list first, and the remainder is
+        # <server> <verb> [args].
+        rest: list[str] = []
+        i = 0
+        while i < len(rest_args):
+            tok = rest_args[i]
+            if tok == "--timeout":
+                if i + 1 >= len(rest_args):
+                    halt(None, "usage", "--timeout requires a value")
+                try:
+                    timeout = float(rest_args[i + 1])
+                except ValueError:
+                    halt(None, "usage",
+                         f"--timeout value is not a number: "
+                         f"{rest_args[i + 1]!r}")
+                i += 2
+                continue
+            if tok == "--result-file":
+                if i + 1 >= len(rest_args):
+                    halt(None, "usage", "--result-file requires a value")
+                result_file = rest_args[i + 1]
+                i += 2
+                continue
+            if tok == "--require-emit-payload":
+                # Declaration/assertion flag (used by generated shims): the
+                # registration is the policy; this asserts it is SATISFIABLE.
+                # Resolved NOW, at startup — fail fast before any work,
+                # rather than at failure time when the artifact matters.
+                require_emit = True
+                i += 1
+                continue
+            rest.append(tok)
+            i += 1
+
+        if not rest:
+            halt(None, "usage",
+                 f"usage: mcp-bridge --alias {alias} <server> "
+                 "<ping|list|call|batch|generate> [args]")
+
+        server_name = rest[0]
         srv_db = ServersDB(alias)
         try:
             entry = srv_db.require_server(server_name)
         except Exception as e:
             halt(None, "unknown_server", str(e))
 
-        timeout = DEFAULT_TIMEOUT
-        result_file: Optional[str] = None
-
-        # Operational flags (exact strings, not arguments).
-        rest = rest_args[1:]
-        while rest and rest[0] in ("--timeout", "--result-file"):
-            if rest[0] == "--timeout":
-                if len(rest) < 2:
-                    halt(None, "usage", "--timeout requires a value")
-                try:
-                    timeout = float(rest[1])
-                except ValueError:
-                    halt(None, "usage",
-                         f"--timeout value is not a number: {rest[1]!r}")
-                rest = rest[2:]
-            elif rest[0] == "--result-file":
-                if len(rest) < 2:
-                    halt(None, "usage", "--result-file requires a value")
-                result_file = rest[1]
-                rest = rest[2:]
+        # Fail-fast assertion: if the caller requires emit-payload, verify
+        # the registration resolves before doing anything else.
+        if require_emit:
+            from mcp_bridge.central_db import client_emit_payload_dir
+            try:
+                client_emit_payload_dir(alias)
+            except ValueError as e:
+                halt(None, "require_emit_payload_failed",
+                     f"--require-emit-payload was passed but the emit-payload"
+                     f" registration for alias {alias!r} is not satisfiable:"
+                     f"\n  {e}")
 
         cmd = entry["command"]
         expected_version = entry["expected_version"]
@@ -1155,11 +1287,11 @@ def main(argv: list[str]) -> None:
                                       "server": server_name,
                                       "timeout": timeout})
 
-        if not rest:
+        if len(rest) < 2:
             halt(wire, "usage",
                  f"usage: mcp-bridge --alias {alias} {server_name} "
                  "<ping|list|call|batch|generate> [args]")
-        verb = rest[0]
+        verb = rest[1]
 
         # Verb whitelist: exact strings. Report-only near-miss hint.
         if verb not in VERBS:
@@ -1189,10 +1321,10 @@ def main(argv: list[str]) -> None:
 
         # Pre-flight structural validation for batch.
         if verb == "batch":
-            if len(rest) < 2:
+            if len(rest) < 3:
                 halt(wire, "usage", "batch <ops_file.json>")
             assert allowlist is not None
-            preflight_validate_batch(wire, rest[1], allowlist)
+            preflight_validate_batch(wire, rest[2], allowlist)
 
         # `generate` dispatches to the sibling generator module. It reads the
         # wirelog's tools_listed evidence — no server connection needed.
@@ -1202,7 +1334,7 @@ def main(argv: list[str]) -> None:
                 halt(wire, "usage",
                      "generate --out DIR  (--out is required; no default)")
             out_dir: Optional[Path] = None
-            gen_args = rest[1:]
+            gen_args = rest[2:]
             if "--out" in gen_args:
                 gidx = gen_args.index("--out")
                 if gidx + 1 >= len(gen_args):
@@ -1220,7 +1352,8 @@ def main(argv: list[str]) -> None:
             return
 
         # Spawn + handshake.
-        client = McpClient(wire, cmd, timeout)
+        client = McpClient(wire, cmd, timeout, alias=alias,
+                           server=server_name)
         version = client.initialize()
 
         # Version pinning: a mismatch is a warning, never silently ignored.
@@ -1238,17 +1371,18 @@ def main(argv: list[str]) -> None:
             elif verb == "list":
                 cmd_list(client, wire, server_name)
             elif verb == "call":
-                if len(rest) < 3:
+                if len(rest) < 4:
                     halt(wire, "usage", "call <tool_name> <args_file.json>")
                 assert allowlist is not None and schema_registry is not None
                 cmd_call(client, wire, server_name, allowlist, schema_registry,
-                         auto_delete, rest[1], rest[2], result_file)
+                         auto_delete, rest[2], rest[3], result_file,
+                         alias=alias)
             elif verb == "batch":
-                if len(rest) < 2:
+                if len(rest) < 3:
                     halt(wire, "usage", "batch <ops_file.json>")
                 assert allowlist is not None and schema_registry is not None
                 cmd_batch(client, wire, server_name, allowlist, schema_registry,
-                          auto_delete, rest[1], result_file)
+                          auto_delete, rest[2], result_file, alias=alias)
         finally:
             client.close()
             if schema_registry is not None:

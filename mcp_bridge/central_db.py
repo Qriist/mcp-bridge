@@ -89,16 +89,74 @@ def shape_registry_db_path() -> Path:
     return schema_registry_dir() / "schema_registry.db"
 
 
+def client_emit_payload_dir(alias: str) -> Path:
+    """Resolve a client's registered emit-payload directory.
+
+    HARD-REJECTS (raising ValueError) when:
+      - no emit-payload path is registered for the alias,
+      - the resolved path escapes the client's workspace,
+      - the directory does not already exist.
+
+    The bridge NEVER creates this directory: it is caller-facing evidence
+    space inside the workspace, and "never creates" applies to it doubly.
+    The caller creates the directory; the bridge only writes into it.
+    """
+    db = CentralDB()
+    try:
+        client = db.get_client(alias)
+    finally:
+        db.close()
+
+    if client is None:
+        raise ValueError(f"alias {alias!r} is not registered")
+
+    rel = client.get("emit_payload_path")
+    if not rel:
+        raise ValueError(
+            f"alias {alias!r} has no emit-payload directory registered. "
+            f"Register one: mcp-bridge register --alias {alias} "
+            f"--emit-payload <relpath> (the directory must already exist"
+            f" inside the workspace)")
+
+    workspace = Path(client["workspace"]).resolve()
+    resolved = (workspace / rel).resolve()
+
+    # Hard-reject any path that escapes the workspace.
+    try:
+        resolved.relative_to(workspace)
+    except ValueError:
+        raise ValueError(
+            f"emit-payload path {rel!r} for alias {alias!r} resolves to "
+            f"{resolved}, which is OUTSIDE the workspace {workspace}. "
+            f"The emit-payload directory must be inside the workspace.")
+
+    if not resolved.is_dir():
+        raise ValueError(
+            f"emit-payload directory {resolved} for alias {alias!r} does not "
+            f"exist. The bridge never creates it — create the directory "
+            f"yourself, then retry.")
+
+    return resolved
+
+
 # ---------------------------------------------------------------- schema
 
 _CLIENTS_DDL = """
 CREATE TABLE IF NOT EXISTS clients (
-    alias      TEXT PRIMARY KEY,
-    workspace  TEXT NOT NULL,
-    registered REAL NOT NULL,
-    note       TEXT
+    alias             TEXT PRIMARY KEY,
+    workspace         TEXT NOT NULL,
+    registered        REAL NOT NULL,
+    note              TEXT,
+    emit_payload_path TEXT
 );
 """
+
+# Migration: add emit_payload_path to databases created before this column
+# existed. SQLite supports ADD COLUMN; existing rows get NULL.
+_MIGRATIONS = (
+    ("emit_payload_path",
+     "ALTER TABLE clients ADD COLUMN emit_payload_path TEXT"),
+)
 
 _SERVERS_DDL = """
 CREATE TABLE IF NOT EXISTS servers (
@@ -141,7 +199,16 @@ class CentralDB:
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA busy_timeout=5000")
         self._conn.executescript(_CLIENTS_DDL)
+        self._migrate()
         self._conn.commit()
+
+    def _migrate(self) -> None:
+        """Add columns introduced after a database was first created."""
+        cols = {row[1] for row in
+                self._conn.execute("PRAGMA table_info(clients)")}
+        for col, ddl in _MIGRATIONS:
+            if col not in cols:
+                self._conn.execute(ddl)
 
     def close(self) -> None:
         if self._conn is not None:
@@ -152,9 +219,15 @@ class CentralDB:
     # -- clients -----------------------------------------------------------
 
     def register_client(self, alias: str, workspace: str,
-                        note: Optional[str] = None) -> None:
+                        note: Optional[str] = None,
+                        emit_payload_path: Optional[str] = None) -> None:
         """Register a client. Halts if alias already exists (no silent
-        overwrite). Literal strict == on alias — no normalization."""
+        overwrite). Literal strict == on alias — no normalization.
+
+        `emit_payload_path` is a workspace-relative path to the directory
+        where failed-emission payloads are written. It is NOT created here:
+        the directory must already exist inside the workspace.
+        """
         if not isinstance(alias, str) or not alias:
             raise ClientExistsError("alias must be a non-empty string")
         existing = self._conn.execute(
@@ -164,20 +237,31 @@ class CentralDB:
                 f"alias {alias!r} is already registered; remove it first "
                 f"or choose a different alias")
         self._conn.execute(
-            "INSERT INTO clients (alias, workspace, registered, note) "
-            "VALUES (?,?,?,?)",
-            (alias, workspace, time.time(), note))
+            "INSERT INTO clients (alias, workspace, registered, note, "
+            "emit_payload_path) VALUES (?,?,?,?,?)",
+            (alias, workspace, time.time(), note, emit_payload_path))
+        self._conn.commit()
+
+    def set_emit_payload_path(self, alias: str, rel_path: str) -> None:
+        """(Re-)register a client's emit-payload path. Halts if the alias
+        is unknown. The directory itself is NOT created."""
+        if self.get_client(alias) is None:
+            raise ClientNotFoundError(f"alias {alias!r} is not registered")
+        self._conn.execute(
+            "UPDATE clients SET emit_payload_path=? WHERE alias=?",
+            (rel_path, alias))
         self._conn.commit()
 
     def get_client(self, alias: str) -> Optional[dict]:
         """Look up a client by alias. Returns dict or None."""
         row = self._conn.execute(
-            "SELECT alias, workspace, registered, note FROM clients "
-            "WHERE alias=?", (alias,)).fetchone()
+            "SELECT alias, workspace, registered, note, emit_payload_path "
+            "FROM clients WHERE alias=?", (alias,)).fetchone()
         if row is None:
             return None
         return {"alias": row[0], "workspace": row[1],
-                "registered": row[2], "note": row[3]}
+                "registered": row[2], "note": row[3],
+                "emit_payload_path": row[4]}
 
     def require_client(self, alias: str) -> dict:
         """Look up a client, halting loudly if unknown. Literal strict ==."""
@@ -193,10 +277,10 @@ class CentralDB:
 
     def list_clients(self) -> list[dict]:
         rows = self._conn.execute(
-            "SELECT alias, workspace, registered, note FROM clients "
-            "ORDER BY alias").fetchall()
+            "SELECT alias, workspace, registered, note, emit_payload_path "
+            "FROM clients ORDER BY alias").fetchall()
         return [{"alias": r[0], "workspace": r[1], "registered": r[2],
-                 "note": r[3]} for r in rows]
+                 "note": r[3], "emit_payload_path": r[4]} for r in rows]
 
     def remove_client(self, alias: str) -> None:
         """Remove a client registration. Halts if not found."""
