@@ -480,5 +480,118 @@ class TestGenerateShims(unittest.TestCase):
             gs.generate("srv", self.out)
 
 
+# ---------------------------------------------------------------- batch pre-flight
+
+class TestBatchPreflight(unittest.TestCase):
+    """Pre-flight structural validation catches obvious batch mistakes
+    before the server is spawned, reporting ALL problems at once."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.db = Path(self.tmp) / "w.db"
+
+    def _write_ops(self, ops: list) -> str:
+        p = Path(self.tmp) / "ops.json"
+        p.write_text(json.dumps(ops), encoding="utf-8")
+        return str(p)
+
+    def test_valid_ops_pass(self):
+        from mcp_bridge import bridge
+        w = Wirelog(self.db, "srv", "sess-1")
+        try:
+            ops_path = self._write_ops([
+                {"tool": "md_test", "args": {"path": "x"}},
+                {"tool": "md_other", "args_file": "other.json"},
+            ])
+            # Should not raise.
+            bridge.preflight_validate_batch(w, ops_path, ["md_test", "md_other"])
+        finally:
+            w.close()
+
+    def test_missing_tool_key_caught(self):
+        from mcp_bridge import bridge
+        w = Wirelog(self.db, "srv", "sess-1")
+        try:
+            ops_path = self._write_ops([{"args": {}}])
+            with self.assertRaises(SystemExit):
+                bridge.preflight_validate_batch(w, ops_path, [])
+        finally:
+            w.close()
+
+    def test_non_dict_op_caught(self):
+        from mcp_bridge import bridge
+        w = Wirelog(self.db, "srv", "sess-1")
+        try:
+            ops_path = self._write_ops(["not_a_dict"])
+            with self.assertRaises(SystemExit):
+                bridge.preflight_validate_batch(w, ops_path, [])
+        finally:
+            w.close()
+
+    def test_empty_tool_string_caught(self):
+        from mcp_bridge import bridge
+        w = Wirelog(self.db, "srv", "sess-1")
+        try:
+            ops_path = self._write_ops([{"tool": "", "args": {}}])
+            with self.assertRaises(SystemExit):
+                bridge.preflight_validate_batch(w, ops_path, [])
+        finally:
+            w.close()
+
+    def test_no_args_nor_args_file_caught(self):
+        from mcp_bridge import bridge
+        w = Wirelog(self.db, "srv", "sess-1")
+        try:
+            ops_path = self._write_ops([{"tool": "md_test"}])
+            with self.assertRaises(SystemExit):
+                bridge.preflight_validate_batch(w, ops_path, [])
+        finally:
+            w.close()
+
+    def test_args_wrong_type_caught(self):
+        from mcp_bridge import bridge
+        w = Wirelog(self.db, "srv", "sess-1")
+        try:
+            ops_path = self._write_ops([{"tool": "md_test", "args": "notdict"}])
+            with self.assertRaises(SystemExit):
+                bridge.preflight_validate_batch(w, ops_path, [])
+        finally:
+            w.close()
+
+    def test_all_problems_reported_at_once(self):
+        from mcp_bridge import bridge
+        w = Wirelog(self.db, "srv", "sess-1")
+        try:
+            ops_path = self._write_ops([
+                {"missing": "tool"},
+                "not_a_dict",
+                {"tool": "", "args": {}},
+            ])
+            with self.assertRaises(SystemExit):
+                bridge.preflight_validate_batch(w, ops_path, [])
+            # Verify the wirelog recorded all problems.
+            row = w._conn.execute(
+                "SELECT detail FROM events WHERE kind='batch_preflight_failed'"
+            ).fetchone()
+            import json as _json
+            d = _json.loads(row[0])
+            self.assertEqual(d["problem_count"], 4)  # 3 ops, but non-dict counts once + missing-tool + empty-tool + no-args
+        finally:
+            w.close()
+
+    def test_preflight_does_not_check_allowlist(self):
+        # Pre-flight is structural only; allowlist gating stays per-step.
+        from mcp_bridge import bridge
+        w = Wirelog(self.db, "srv", "sess-1")
+        try:
+            ops_path = self._write_ops([
+                {"tool": "not_in_allowlist", "args": {}},
+            ])
+            # Empty allowlist — pre-flight should NOT halt on this.
+            bridge.preflight_validate_batch(w, ops_path, [])
+        finally:
+            w.close()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

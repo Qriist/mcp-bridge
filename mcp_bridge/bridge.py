@@ -583,6 +583,85 @@ def _print_text(text: str) -> None:
         print(text)
 
 
+def preflight_validate_batch(wire: Wirelog, ops_path: str,
+                             allowlist: list[str]) -> None:
+    """Pre-flight structural validation for a batch ops file.
+
+    Runs BEFORE the server is spawned. Catches obvious structural mistakes
+    in the ops file and reports ALL of them at once, rather than discovering
+    them one-at-a-time at execution. This is structural sanity only — no
+    schema checking (that remains the server's job, validated per-step at
+    execution time). No tool-name allowlist checking here either: that is a
+    routing decision that belongs at execution time, where the wirelog can
+    record it accurately with not_run tracking.
+
+    Checks performed per op:
+      - Is it a dict?
+      - Does it have a 'tool' key?
+      - Is 'tool' a non-empty string?
+      - Does it have 'args' or 'args_file'? (exactly one preferred; both is
+        allowed but args_file wins at execution)
+      - Is 'args_file' a non-empty string (if present)?
+      - Is 'args' a dict (if present)?
+
+    If any problems are found, they are ALL collected, recorded in the
+    wirelog, printed together, and the bridge halts WITHOUT spawning the
+    server. If clean, execution proceeds normally.
+    """
+    ops = read_args_file(wire, ops_path, expect="list")
+    problems: list[str] = []
+
+    for i, op in enumerate(ops):
+        if not isinstance(op, dict):
+            problems.append(
+                f"Step {i}: not a JSON object (got {type(op).__name__}: "
+                f"{repr(op)[:80]})")
+            continue
+
+        if "tool" not in op:
+            problems.append(f"Step {i}: missing required key 'tool'")
+        else:
+            tool = op["tool"]
+            if not isinstance(tool, str):
+                problems.append(
+                    f"Step {i}: 'tool' is not a string "
+                    f"(got {type(tool).__name__}: {repr(tool)[:80]})")
+            elif not tool:
+                problems.append(f"Step {i}: 'tool' is an empty string")
+
+        has_args = "args" in op
+        has_args_file = "args_file" in op
+
+        if not has_args and not has_args_file:
+            problems.append(
+                f"Step {i}: has neither 'args' nor 'args_file'")
+        if has_args_file:
+            af = op["args_file"]
+            if not isinstance(af, str) or not af:
+                problems.append(
+                    f"Step {i}: 'args_file' is not a non-empty string "
+                    f"(got {repr(af)[:80]})")
+        if has_args:
+            a = op["args"]
+            if not isinstance(a, dict):
+                problems.append(
+                    f"Step {i}: 'args' is not a JSON object "
+                    f"(got {type(a).__name__})")
+
+    if problems:
+        # Record ALL problems in the wirelog, then halt. No server spawned.
+        wire.event("batch_preflight_failed", outcome="fail",
+                   detail={"ops_path": ops_path,
+                           "problem_count": len(problems),
+                           "problems": problems})
+        msg = (f"PRE-FLIGHT ERROR: {len(problems)} problem(s) found in "
+               f"{ops_path}:\n" + "\n".join(f"  - {p}" for p in problems)
+               + "\nFix these and retry. No server was spawned.")
+        print(f"mcp-bridge: HALT — batch_preflight_failed: {msg}",
+              file=sys.stderr)
+        raise SystemExit(2)
+
+
 def cmd_batch(client: McpClient, wire: Wirelog, server: str,
               allowlist: list[str], registry: SchemaRegistry,
               auto_delete: dict, ops_path: str,
@@ -794,6 +873,16 @@ def main(argv: list[str]) -> None:
     if verb in ("call", "batch"):
         allowlist = load_allowlist(WORKSPACE / allowlist_path)
         schema_registry = SchemaRegistry(WORKSPACE / schema_registry_path)
+
+    # Pre-flight structural validation for batch: catch obvious mistakes
+    # in the ops file BEFORE spawning the server. Reports ALL problems at
+    # once. Structural sanity only — no schema checking, no allowlist gate
+    # (those remain per-step at execution time).
+    if verb == "batch":
+        if len(rest) < 2:
+            halt(wire, "usage", "batch <ops_file.json>")
+        assert allowlist is not None
+        preflight_validate_batch(wire, rest[1], allowlist)
 
     # Spawn + handshake.
     client = McpClient(wire, cmd, timeout)
