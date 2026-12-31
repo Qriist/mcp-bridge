@@ -107,18 +107,28 @@ def _now() -> float:
 # ---------------------------------------------------------------- wirelog
 
 class Wirelog:
-    """Per-server append-only evidence log, backed by SQLite.
+    """Per-(caller, server) append-only evidence log, backed by SQLite.
 
     Opens (and commits a session_start row) before anything else; refuses
     to run if it cannot. Every event is chained: `prev_hash` is the SHA-512
     of the previous row's serialized fields, so the chain is verifiable
     end-to-end and truncation/tampering is detectable.
+
+    Recording policy (user ruling 2026-12-31): the HEALTHY path is not
+    recorded by default. `verbose=False` (the default) drops events marked
+    `success=True` — schema_validated, the request pin, ok responses,
+    args_read, args_pruned, per-step batch rows, ping, tools_listed.
+    Failure-path events and session structure are ALWAYS recorded.
+    The mechanism exists so success logging can be toggled on at will;
+    the default keeps the everyday log small.
     """
 
-    def __init__(self, path: Path, server: str, session_id: str):
+    def __init__(self, path: Path, server: str, session_id: str,
+                 verbose: bool = False):
         self.path = Path(path)
         self.server = server
         self.session_id = session_id
+        self.verbose = verbose
         self._conn: Optional[sqlite3.Connection] = None
         self._open()
 
@@ -156,8 +166,9 @@ class Wirelog:
               payload: Optional[Any] = None,
               payload_sha512: Optional[str] = None,
               detail: Optional[dict] = None,
-              **extra: Any) -> int:
-        """Append one event row. Returns its seq.
+              success: bool = False,
+              **extra: Any) -> Optional[int]:
+        """Append one event row. Returns its seq, or None if dropped.
 
         `payload` is recorded verbatim for FAILED emissions (Reading B);
         healthy emissions are pin-only. `payload_sha512` pins the canonical
@@ -165,7 +176,15 @@ class Wirelog:
 
         `detail` is a dict of per-kind fields. `**extra` is merged into it
         (extra wins on collision), so both call styles work.
+
+        `success=True` marks a healthy-path event. When `self.verbose` is
+        False (the default), such events are DROPPED — not recorded. This
+        is the toggle: the mechanism exists, the default is off. Failure-path
+        and structural events pass `success=False` and are always recorded.
         """
+        if success and not self.verbose:
+            return None
+
         conn = self._conn
         if conn is None:
             raise RuntimeError("wirelog is closed")

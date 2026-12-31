@@ -157,7 +157,7 @@ class TestSchemaRegistry(unittest.TestCase):
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
-        self.reg = SchemaRegistry(Path(self.tmp) / "r.db")
+        self.reg = SchemaRegistry(Path(self.tmp) / "r.db", server="srv")
 
     def tearDown(self):
         self.reg.close()
@@ -233,40 +233,113 @@ class TestValidation(unittest.TestCase):
         self.assertEqual(json.dumps(args, sort_keys=True), before)
 
 
-# ---------------------------------------------------------------- registry file
+# ---------------------------------------------------------------- central DB
 
-class TestRegistryFile(unittest.TestCase):
-    """Duplicate keys halt; tight charset; no default branch."""
+class TestCentralDB(unittest.TestCase):
+    """Bridge-central state: clients and per-caller servers. Uniqueness is
+    enforced by SQLite PRIMARY KEYs — the JSON duplicate-key hack is gone
+    because the storage model changed."""
 
-    def test_duplicate_key_halts(self):
-        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
-            f.write('{"a": {"command": ["x"]}, "a": {"command": ["y"]}}')
-            p = f.name
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.db_path = Path(self.tmp) / "bridge.db"
+
+    def test_register_and_get_client(self):
+        from mcp_bridge.central_db import CentralDB
+        db = CentralDB(self.db_path)
         try:
-            with self.assertRaises(SystemExit):
-                bridge.load_registry(Path(p))
+            db.register_client("alice", "F:/Projects/alice", note="test")
+            c = db.get_client("alice")
+            self.assertIsNotNone(c)
+            self.assertEqual(c["alias"], "alice")
+            self.assertEqual(c["workspace"], "F:/Projects/alice")
+            self.assertEqual(c["note"], "test")
         finally:
-            os.unlink(p)
+            db.close()
 
-    def test_bad_charset_key_halts(self):
-        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
-            f.write('{"bad key!": {"command": ["x"]}}')
-            p = f.name
+    def test_duplicate_alias_halts(self):
+        from mcp_bridge.central_db import CentralDB, ClientExistsError
+        db = CentralDB(self.db_path)
         try:
-            with self.assertRaises(SystemExit):
-                bridge.load_registry(Path(p))
+            db.register_client("alice", "F:/x")
+            with self.assertRaises(ClientExistsError):
+                db.register_client("alice", "F:/y")
         finally:
-            os.unlink(p)
+            db.close()
 
-    def test_valid_registry_loads(self):
-        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
-            f.write('{"srv": {"command": ["x"], "expected_version": "1.0"}}')
-            p = f.name
+    def test_unknown_client_halts(self):
+        from mcp_bridge.central_db import CentralDB, ClientNotFoundError
+        db = CentralDB(self.db_path)
         try:
-            d = bridge.load_registry(Path(p))
-            self.assertIn("srv", d)
+            with self.assertRaises(ClientNotFoundError):
+                db.require_client("nobody")
         finally:
-            os.unlink(p)
+            db.close()
+
+    def test_list_clients_ordered(self):
+        from mcp_bridge.central_db import CentralDB
+        db = CentralDB(self.db_path)
+        try:
+            db.register_client("bob", "F:/b")
+            db.register_client("alice", "F:/a")
+            names = [c["alias"] for c in db.list_clients()]
+            self.assertEqual(names, ["alice", "bob"])
+        finally:
+            db.close()
+
+    def test_remove_client(self):
+        from mcp_bridge.central_db import CentralDB, ClientNotFoundError
+        db = CentralDB(self.db_path)
+        try:
+            db.register_client("alice", "F:/x")
+            db.remove_client("alice")
+            self.assertIsNone(db.get_client("alice"))
+            with self.assertRaises(ClientNotFoundError):
+                db.remove_client("alice")
+        finally:
+            db.close()
+
+    def test_server_roundtrip(self):
+        from mcp_bridge.central_db import ServersDB
+        srv_db = ServersDB("alice", Path(self.tmp) / "servers.db")
+        try:
+            srv_db.register_server("uuid_md", ["uuid-md-mcp"],
+                                   expected_version="0.16.0")
+            s = srv_db.get_server("uuid_md")
+            self.assertEqual(s["command"], ["uuid-md-mcp"])
+            self.assertEqual(s["expected_version"], "0.16.0")
+            # success_logging defaults to OFF.
+            self.assertFalse(s["success_logging"])
+        finally:
+            srv_db.close()
+
+    def test_duplicate_server_halts(self):
+        from mcp_bridge.central_db import ServersDB, ServerExistsError
+        srv_db = ServersDB("alice", Path(self.tmp) / "servers.db")
+        try:
+            srv_db.register_server("uuid_md", ["uuid-md-mcp"])
+            with self.assertRaises(ServerExistsError):
+                srv_db.register_server("uuid_md", ["other"])
+        finally:
+            srv_db.close()
+
+    def test_unknown_server_halts(self):
+        from mcp_bridge.central_db import ServersDB, ServerNotFoundError
+        srv_db = ServersDB("alice", Path(self.tmp) / "servers.db")
+        try:
+            with self.assertRaises(ServerNotFoundError):
+                srv_db.require_server("nope")
+        finally:
+            srv_db.close()
+
+    def test_success_logging_toggle_stored(self):
+        from mcp_bridge.central_db import ServersDB
+        srv_db = ServersDB("alice", Path(self.tmp) / "servers.db")
+        try:
+            srv_db.register_server("srv", ["x"], success_logging=True)
+            self.assertTrue(srv_db.get_server("srv")["success_logging"])
+        finally:
+            srv_db.close()
 
 
 # ---------------------------------------------------------------- auto-delete
@@ -374,20 +447,30 @@ class TestGenerateShims(unittest.TestCase):
     """The generator emits best-effort shim templates + verbatim schemas,
     only to an explicit --out directory. No default location."""
 
+    ALIAS = "testalias"
+
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.out = Path(self.tmp) / "shims"
+        # Point MCP_BRIDGE_HOME at a temp dir so the generator reads evidence
+        # from an isolated central domain, not the real ~/.mcp-bridge/.
+        self._orig_home = os.environ.get("MCP_BRIDGE_HOME")
+        os.environ["MCP_BRIDGE_HOME"] = self.tmp
 
-    def _write_evidence(self, server: str, tools: list) -> None:
-        """Write a tools_listed event into a wirelog the generator reads."""
-        from mcp_bridge import generate_shims as gs
-        # The generator reads WORKSPACE/wirelogs/<server>.db; monkeypatch
-        # WORKSPACE to a temp dir and seed the evidence there.
-        self._orig_workspace = gs.WORKSPACE
-        gs.WORKSPACE = Path(self.tmp)
-        (Path(self.tmp) / "wirelogs").mkdir(parents=True, exist_ok=True)
+    def tearDown(self):
+        if self._orig_home is None:
+            os.environ.pop("MCP_BRIDGE_HOME", None)
+        else:
+            os.environ["MCP_BRIDGE_HOME"] = self._orig_home
+
+    def _write_evidence(self, server: str, tools: list,
+                        version: str = "1.0") -> None:
+        """Write a tools_listed event into the per-caller wirelog the
+        generator reads (central domain, keyed by alias)."""
+        from mcp_bridge.central_db import client_wirelog_path
         import sqlite3 as _sqlite3
-        conn = _sqlite3.connect(str(Path(self.tmp) / "wirelogs" / f"{server}.db"))
+        db = client_wirelog_path(self.ALIAS, server)
+        conn = _sqlite3.connect(str(db))
         conn.execute(
             "CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT,"
             " ts REAL, session_id TEXT, server TEXT, kind TEXT, tool TEXT,"
@@ -396,27 +479,32 @@ class TestGenerateShims(unittest.TestCase):
         conn.execute(
             "INSERT INTO events (ts, session_id, server, kind, detail)"
             " VALUES (1, 's', ?, 'tools_listed', ?)",
-            (server, json.dumps({"tools": tools,
+            (server, json.dumps({"tools": tools, "version": version,
                                  "names": [t["name"] for t in tools]})))
         conn.commit()
         conn.close()
 
-    def tearDown(self):
-        from mcp_bridge import generate_shims as gs
-        if hasattr(self, "_orig_workspace"):
-            gs.WORKSPACE = self._orig_workspace
-
     def test_missing_out_halts(self):
         from mcp_bridge import generate_shims as gs
         with self.assertRaises(SystemExit) as ctx:
-            # cli() with no --out must halt loud.
             old_argv = sys.argv
-            sys.argv = ["generate_shims", "srv"]
+            sys.argv = ["generate_shims", "--alias", self.ALIAS, "srv"]
             try:
                 gs.cli()
             finally:
                 sys.argv = old_argv
         self.assertIn("--out is required", str(ctx.exception))
+
+    def test_missing_alias_halts(self):
+        from mcp_bridge import generate_shims as gs
+        with self.assertRaises(SystemExit) as ctx:
+            old_argv = sys.argv
+            sys.argv = ["generate_shims", "srv", "--out", str(self.out)]
+            try:
+                gs.cli()
+            finally:
+                sys.argv = old_argv
+        self.assertIn("--alias is required", str(ctx.exception))
 
     def test_generates_shim_and_schema_per_tool(self):
         from mcp_bridge import generate_shims as gs
@@ -426,7 +514,7 @@ class TestGenerateShims(unittest.TestCase):
                                                  "level": {"type": "integer"}},
                                   "required": ["path"]}}]
         self._write_evidence("srv", tools)
-        written = gs.generate("srv", self.out)
+        written = gs.generate(self.ALIAS, "srv", self.out)
         # bridge_call.py + md_test.py + md_test.schema.json = 3 files
         self.assertEqual(len(written), 3)
         self.assertTrue((self.out / "bridge_call.py").is_file())
@@ -439,7 +527,7 @@ class TestGenerateShims(unittest.TestCase):
                   "required": ["path"]}
         tools = [{"name": "md_test", "description": "", "inputSchema": schema}]
         self._write_evidence("srv", tools)
-        gs.generate("srv", self.out)
+        gs.generate(self.ALIAS, "srv", self.out)
         written_schema = json.loads(
             (self.out / "md_test.schema.json").read_text(encoding="utf-8"))
         self.assertEqual(written_schema, schema)
@@ -453,7 +541,7 @@ class TestGenerateShims(unittest.TestCase):
                                                  "n": {"type": "integer"}},
                                   "required": ["path"]}}]
         self._write_evidence("srv", tools)
-        gs.generate("srv", self.out)
+        gs.generate(self.ALIAS, "srv", self.out)
         src = (self.out / "md_test.py").read_text(encoding="utf-8")
         ast.parse(src)  # raises if invalid
 
@@ -465,7 +553,7 @@ class TestGenerateShims(unittest.TestCase):
                                                  "level": {"type": "integer"}},
                                   "required": ["path"]}}]
         self._write_evidence("srv", tools)
-        gs.generate("srv", self.out)
+        gs.generate(self.ALIAS, "srv", self.out)
         src = (self.out / "md_test.py").read_text(encoding="utf-8")
         # path is required -> positional argv[1]
         self.assertIn('args["path"] = sys.argv[1]', src)
@@ -477,7 +565,7 @@ class TestGenerateShims(unittest.TestCase):
         from mcp_bridge import generate_shims as gs
         gs.WORKSPACE = Path(self.tmp)  # no wirelog there
         with self.assertRaises(SystemExit):
-            gs.generate("srv", self.out)
+            gs.generate(self.ALIAS, "srv", self.out)
 
 
 # ---------------------------------------------------------------- batch pre-flight
@@ -591,6 +679,170 @@ class TestBatchPreflight(unittest.TestCase):
             bridge.preflight_validate_batch(w, ops_path, [])
         finally:
             w.close()
+
+
+# ---------------------------------------------------------------- success logging
+
+class TestSuccessLogging(unittest.TestCase):
+    """Success logging is OFF by default: healthy-path events are not
+    recorded. Failures and session structure always are. The mechanism
+    exists so it can be toggled on at will."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.db = Path(self.tmp) / "w.db"
+
+    def _kinds(self, w: Wirelog) -> set:
+        rows = w._conn.execute("SELECT DISTINCT kind FROM events").fetchall()
+        return {r[0] for r in rows}
+
+    def test_success_events_dropped_by_default(self):
+        w = Wirelog(self.db, "srv", "sess-1")  # verbose defaults to False
+        try:
+            w.event("schema_validated", tool="t", outcome="ok", success=True)
+            w.event("request", tool="t", success=True)
+            w.event("response", tool="t", outcome="ok", success=True)
+            w.event("args_read", success=True)
+            kinds = self._kinds(w)
+            # Only session_start (always recorded) is present.
+            self.assertEqual(kinds, {"session_start"})
+        finally:
+            w.close()
+
+    def test_failure_events_always_recorded(self):
+        w = Wirelog(self.db, "srv", "sess-1")
+        try:
+            w.event("schema_validation_failed", tool="t", outcome="fail",
+                    payload={"bad": 1}, success=False)
+            w.event("halt", outcome="call_failed")
+            kinds = self._kinds(w)
+            self.assertIn("schema_validation_failed", kinds)
+            self.assertIn("halt", kinds)
+        finally:
+            w.close()
+
+    def test_session_structure_always_recorded(self):
+        w = Wirelog(self.db, "srv", "sess-1")
+        try:
+            kinds = self._kinds(w)
+            self.assertIn("session_start", kinds)
+        finally:
+            w.close()
+
+    def test_verbose_mode_records_success(self):
+        w = Wirelog(self.db, "srv", "sess-1", verbose=True)
+        try:
+            w.event("schema_validated", tool="t", outcome="ok", success=True)
+            w.event("request", tool="t", success=True)
+            w.event("args_read", success=True)
+            kinds = self._kinds(w)
+            self.assertIn("schema_validated", kinds)
+            self.assertIn("request", kinds)
+            self.assertIn("args_read", kinds)
+        finally:
+            w.close()
+
+    def test_dropped_event_returns_none(self):
+        w = Wirelog(self.db, "srv", "sess-1")
+        try:
+            seq = w.event("args_read", success=True)
+            self.assertIsNone(seq)
+        finally:
+            w.close()
+
+    def test_recorded_event_returns_seq(self):
+        w = Wirelog(self.db, "srv", "sess-1")
+        try:
+            seq = w.event("args_read", success=True)  # dropped -> None
+            self.assertIsNone(seq)
+            seq2 = w.event("halt", outcome="x")
+            self.assertIsNotNone(seq2)
+        finally:
+            w.close()
+
+    def test_tools_listed_is_not_success_gated(self):
+        # tools_listed is import evidence, not success logging (user ruling):
+        # cmd_list does not pass success=True, so it records regardless.
+        w = Wirelog(self.db, "srv", "sess-1")
+        try:
+            w.event("tools_listed", outcome="ok", count=3, names=["a", "b", "c"])
+            self.assertIn("tools_listed", self._kinds(w))
+        finally:
+            w.close()
+
+
+# ---------------------------------------------------------------- shared registry
+
+class TestSharedSchemaRegistry(unittest.TestCase):
+    """The schema registry is SHARED across clients, keyed
+    (server, tool, version). Version is in the key, so clients on different
+    versions never collide, and dedup works across callers."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.db_path = Path(self.tmp) / "registry.db"
+
+    def test_same_shape_same_server_dedups(self):
+        schema = {"type": "object", "required": ["a"]}
+        r1 = SchemaRegistry(self.db_path, server="srv")
+        try:
+            sha = r1.import_tool("t", "1.0", schema)
+        finally:
+            r1.close()
+        r2 = SchemaRegistry(self.db_path, server="srv")
+        try:
+            sha2 = r2.import_tool("t2", "1.0", schema)
+            self.assertEqual(sha, sha2)
+            n = r2._conn.execute("SELECT COUNT(*) FROM shapes").fetchone()[0]
+            self.assertEqual(n, 1)  # one body, two pointers
+        finally:
+            r2.close()
+
+    def test_different_servers_do_not_collide(self):
+        schema = {"type": "object", "required": ["a"]}
+        r = SchemaRegistry(self.db_path, server="srvA")
+        try:
+            r.import_tool("t", "1.0", schema)
+        finally:
+            r.close()
+        # srvB has not registered this tool.
+        rB = SchemaRegistry(self.db_path, server="srvB")
+        try:
+            with self.assertRaises(SchemaRegistryError):
+                rB.get_shape("t", "1.0")
+        finally:
+            rB.close()
+
+    def test_different_versions_do_not_collide(self):
+        s1 = {"type": "object", "required": ["a"]}
+        s2 = {"type": "object", "required": ["a", "b"]}
+        r = SchemaRegistry(self.db_path, server="srv")
+        try:
+            r.import_tool("t", "1.0", s1)
+            r.import_tool("t", "2.0", s2)
+            self.assertEqual(r.get_shape("t", "1.0"), s1)
+            self.assertEqual(r.get_shape("t", "2.0"), s2)
+            self.assertEqual(sorted(r.registered_versions("t")), ["1.0", "2.0"])
+        finally:
+            r.close()
+
+    def test_unregistered_version_halts(self):
+        r = SchemaRegistry(self.db_path, server="srv")
+        try:
+            r.import_tool("t", "1.0", {"type": "object"})
+            with self.assertRaises(SchemaRegistryError):
+                r.get_shape("t", "9.9")
+        finally:
+            r.close()
+
+    def test_error_names_the_server(self):
+        r = SchemaRegistry(self.db_path, server="srvX")
+        try:
+            with self.assertRaises(SchemaRegistryError) as ctx:
+                r.get_shape("t", "1.0")
+            self.assertIn("srvX", str(ctx.exception))
+        finally:
+            r.close()
 
 
 if __name__ == "__main__":

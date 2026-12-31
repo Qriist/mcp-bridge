@@ -4,20 +4,26 @@ One harness-side tool that lets ANY harness without native MCP support drive
 ANY stdio MCP server over newline-delimited JSON-RPC 2.0.
 
 Design (settled 2026-12-31, user rulings; see session record):
-- Registry-gated: servers.json maps server names to spawn commands. Unknown
-  name = loud halt. Duplicate keys = halt. No default branch anywhere.
-- Literal strict `==` gates: server name, tool name, verb. No normalizing
-  for acceptance. Near-miss hint is report-only.
+- Bridge-central state: the bridge is a tool, like git or python. Its state
+  lives in its own domain (~/.mcp-bridge/, or MCP_BRIDGE_HOME), keyed by
+  --alias. Project repos hold only their own source and their shims.
+- Alias-gated: --alias is REQUIRED on every server invocation. Unknown alias
+  or server = loud halt. No CWD fallback — register a client, or halt.
+- Literal strict `==` gates: alias, server name, tool name, verb. No
+  normalizing for acceptance. Near-miss hint is report-only.
 - Schema-validated: every call's arguments are validated against the
-  server's own published inputSchema, cached per (tool, version) in the
-  deduplicated schema store. Validate, NEVER coerce or repair.
-- Fail-closed everywhere: unknown server, unknown tool, malformed args,
-  unregistered version, dangling pointer — all halt loudly, naming the
-  exact offending value.
+  server's own published inputSchema, from the SHARED schema registry keyed
+  (server, tool, version). Validate, NEVER coerce or repair.
+- Fail-closed everywhere: unknown alias, unknown server, unknown tool,
+  malformed args, unregistered version, dangling pointer — all halt loudly,
+  naming the exact offending value.
 - Evidence-first: the wirelog opens and commits session_start BEFORE the
   server is spawned. If it cannot, the bridge refuses to run.
 - Reading B recording: healthy emissions are pin-only; failed emissions
   carry the full payload.
+- Success logging is OFF by default: healthy-path events are not recorded
+  unless the caller's server config enables it. The mechanism exists; the
+  default keeps the everyday log small.
 - Auto-delete: on success (bridge validation clean AND endpoint clean), the
   bridge deletes the args file by default, per-tool toggleable. A batch
   prunes nothing mid-flight; all step files are deleted only if the whole
@@ -25,10 +31,15 @@ Design (settled 2026-12-31, user rulings; see session record):
 - Arguments travel as files on disk, never through shell quoting.
 
 Usage:
-  python bridge.py <server> ping
-  python bridge.py <server> list
-  python bridge.py <server> call <tool_name> <args_file.json>
-  python bridge.py <server> batch <ops_file.json>
+  mcp-bridge register --alias <name> --workspace <path> [--note <text>]
+  mcp-bridge register-server --alias <name> --server <name> --command <cmd>
+  mcp-bridge clients list
+  mcp-bridge servers list --alias <name>
+  mcp-bridge --alias <name> <server> ping
+  mcp-bridge --alias <name> <server> list
+  mcp-bridge --alias <name> <server> call <tool_name> <args_file.json>
+  mcp-bridge --alias <name> <server> batch <ops_file.json>
+  mcp-bridge --alias <name> <server> generate --out DIR
 
   (optional) --timeout SECONDS      per-call timeout, default 120
   (optional) --result-file PATH     write each call's result text to PATH as
@@ -55,15 +66,13 @@ from mcp_bridge.gate import GateError, check_name, load_allowlist
 from mcp_bridge.schema_registry import SchemaRegistry, SchemaRegistryError
 from mcp_bridge.wirelog import Wirelog, sha512_of, canonical_bytes
 
-BRIDGE_VERSION = "0.1.0"
+BRIDGE_VERSION = "0.2.0"
 
-# Workspace resolution: the bridge reads servers.json and writes its runtime
-# artifacts (wirelogs, allowlists, schema registry) relative to the CURRENT
-# WORKING DIRECTORY, not the package location. Each project runs the bridge
-# from its own folder and gets its own registry and evidence. This is what
-# makes the bridge consumable from many projects via pip install -e: the
-# package is shared, the workspace is per-project.
-WORKSPACE = Path.cwd()
+# State resolution (user ruling 2026-12-31): the bridge is a tool, like git or
+# python. Its state lives in its OWN central domain (~/.mcp-bridge/, or
+# MCP_BRIDGE_HOME), keyed by --alias. There is NO CWD-based workspace and no
+# fallback: register a client, or the bridge halts. Project repos hold only
+# their own source and their shims — never bridge files.
 
 # The one hash algorithm for this project: SHA-512, everywhere.
 # (Imported from wirelog so there is exactly one place it is chosen.)
@@ -112,58 +121,6 @@ def halt(wire: Optional[Wirelog], code: str, message: str,
             pass
     print(f"mcp-bridge: HALT — {code}: {message}", file=sys.stderr)
     raise SystemExit(2)
-
-
-# ---------------------------------------------------------------- registry
-
-def load_registry(path: Path) -> dict:
-    """Parse servers.json. Duplicate keys halt (Python's json.load silently
-    keeps the last — that is exactly the silent resolution the standing rules
-    forbid). Keys outside the tight charset halt. No default branch."""
-    p = Path(path)
-    if not p.is_file():
-        raise SystemExit(f"mcp-bridge: HALT — registry not found: {p}")
-
-    def _no_dupes(pairs: list) -> dict:
-        seen = set()
-        for k, _ in pairs:
-            if k in seen:
-                raise SystemExit(
-                    f"mcp-bridge: HALT — duplicate registry key {k!r} in {p}")
-            seen.add(k)
-        return dict(pairs)
-
-    try:
-        data = json.loads(p.read_text(encoding="utf-8"), object_pairs_hook=_no_dupes)
-    except json.JSONDecodeError as e:
-        raise SystemExit(f"mcp-bridge: HALT — registry {p} is not valid JSON: {e}") from e
-
-    if not isinstance(data, dict):
-        raise SystemExit(f"mcp-bridge: HALT — registry {p} must be a JSON object")
-
-    for name in data:
-        if not _KEY_RE.match(name):
-            raise SystemExit(
-                f"mcp-bridge: HALT — registry key {name!r} outside allowed "
-                f"charset [A-Za-z0-9_.-]")
-
-    return data
-
-
-def resolve_server(registry: dict, name: object) -> dict:
-    """Literal strict `==` against registry keys. Unknown = loud halt naming
-    the offending value, with a report-only near-miss hint."""
-    if not isinstance(name, str):
-        halt(None, "server_name_invalid",
-             f"server name must be a string, got {type(name).__name__}: {name!r}")
-    if name in registry:
-        return registry[name]
-    hint = ""
-    stripped = name.strip()
-    if stripped != name and stripped in registry:
-        hint = f"; note: trailing/leading whitespace — {stripped!r} would match"
-    halt(None, "unknown_server",
-         f"server {name!r} is not in the registry{hint}")
 
 
 # ---------------------------------------------------------------- client
@@ -302,7 +259,8 @@ class McpClient:
         rid = self._next_rid()
         args_sha = sha512_of(arguments)
         self.wire.event("request", tool=name, payload=None,
-                        payload_sha512=args_sha, detail={"id": rid})
+                        payload_sha512=args_sha, success=True,
+                        detail={"id": rid})
         self._send({"jsonrpc": "2.0", "id": rid, "method": "tools/call",
                     "params": {"name": name, "arguments": arguments}})
         try:
@@ -327,6 +285,7 @@ class McpClient:
                 name, arguments, args_sha, rid, "isError")
         self.wire.event("response", tool=name,
                         outcome="error" if is_error else "ok",
+                        success=not is_error,
                         detail={"id": rid, "isError": is_error,
                                 "content": content})
         return is_error, content, failure_seq
@@ -366,7 +325,8 @@ def read_args_file(wire: Wirelog, path_str: str, expect: str) -> Any:
     naming the exact offending value."""
     p = Path(path_str)
     resolved = p.resolve()
-    wire.event("args_read", detail={"path_given": path_str,
+    wire.event("args_read", success=True,
+               detail={"path_given": path_str,
                                     "path_resolved": str(resolved)})
     if not p.exists():
         halt(wire, "args_file_missing", f"args file not found: {path_str}")
@@ -408,7 +368,7 @@ def validate_arguments(wire: Wirelog, registry: SchemaRegistry,
         halt(wire, "schema_unregistered", str(e))
 
     shape_sha = registry.shape_sha_for(tool, version)
-    wire.event("schema_validated", tool=tool, outcome="start",
+    wire.event("schema_validated", tool=tool, outcome="start", success=True,
                detail={"version": version, "shape_sha512": shape_sha})
 
     import jsonschema
@@ -429,7 +389,7 @@ def validate_arguments(wire: Wirelog, registry: SchemaRegistry,
              + "; ".join(f"{'/'.join(map(str, e.path)) or '<root>'}: {e.message}"
                          for e in errors[:5]),
              failure_seq=failure_seq)
-    wire.event("schema_validated", tool=tool, outcome="ok",
+    wire.event("schema_validated", tool=tool, outcome="ok", success=True,
                detail={"version": version, "shape_sha512": shape_sha})
 
 
@@ -442,7 +402,7 @@ def prune_args_file(wire: Wirelog, path_str: str, tool: str) -> None:
     p = Path(path_str)
     try:
         p.unlink()
-        wire.event("args_pruned", tool=tool, outcome="ok",
+        wire.event("args_pruned", tool=tool, outcome="ok", success=True,
                    detail={"path": path_str})
     except OSError as e:
         wire.event("anomaly", outcome="prune_failed", tool=tool,
@@ -456,7 +416,8 @@ def cmd_ping(client: McpClient, wire: Wirelog) -> None:
     can report its version. No tool name is involved — ping must be
     harness-portable and server-agnostic."""
     version = client.server_version
-    wire.event("ping", outcome="ok", detail={"version": version})
+    wire.event("ping", outcome="ok", success=True,
+               detail={"version": version})
     print(f"ping: ok (server version {version or 'unknown'})")
 
 
@@ -466,8 +427,17 @@ def cmd_list(client: McpClient, wire: Wirelog, server: str) -> None:
     # evidence event, so import_allowlist can derive the allowlist AND the
     # schemas from the bridge's own logged evidence — no re-implementation,
     # no second MCP client, and the allowlist is demonstrably evidence-derived.
+    #
+    # The server version is pinned here: the schema registry is keyed
+    # (server, tool, version), so import MUST know which version these
+    # schemas came from. Without it, calls would look up a version the
+    # registry has never seen and halt.
+    #
+    # tools_listed is ALWAYS recorded (user ruling): it is import evidence,
+    # not success logging, so the success_logging toggle does not gate it.
     wire.event("tools_listed", outcome="ok",
                count=len(tools),
+               version=client.server_version,
                names=[t.get("name") for t in tools],
                tools=tools)
     for t in tools:
@@ -691,6 +661,7 @@ def cmd_batch(client: McpClient, wire: Wirelog, server: str,
             halt(wire, "tool_not_allowed", str(e))
 
         wire.event("batch_step_start", tool=tool, outcome="start",
+                   success=True,
                    detail={"step": i, "total": total})
 
         if "args_file" in op:
@@ -740,6 +711,7 @@ def cmd_batch(client: McpClient, wire: Wirelog, server: str,
                  failure_seq=failure_seq)
 
         wire.event("batch_step_ok", tool=tool, outcome="ok",
+                   success=True,
                    detail={"step": i, "total": total})
         # Per-step result file: an op-level "result_file" wins; otherwise the
         # batch-level --result-file is used, suffixed with the step index so
@@ -790,163 +762,434 @@ def _auto_delete_enabled(auto_delete: dict, tool: str) -> bool:
     return default
 
 
+# ---------------------------------------------------------------- management
+
+def cmd_register(args: list[str]) -> None:
+    """mcp-bridge register --alias <name> --workspace <path> [--note <text>]
+
+    One-time client registration. The workspace path is INFORMATIONAL: it
+    records where the project source lives, for human reference and for the
+    generator to place shims. The bridge reads nothing from it at runtime —
+    all bridge state lives in its own central domain.
+    """
+    from mcp_bridge.central_db import CentralDB, ClientExistsError
+
+    alias: Optional[str] = None
+    workspace: Optional[str] = None
+    note: Optional[str] = None
+
+    i = 0
+    while i < len(args):
+        if args[i] == "--alias" and i + 1 < len(args):
+            alias = args[i + 1]; i += 2
+        elif args[i] == "--workspace" and i + 1 < len(args):
+            workspace = args[i + 1]; i += 2
+        elif args[i] == "--note" and i + 1 < len(args):
+            note = args[i + 1]; i += 2
+        else:
+            halt(None, "usage",
+                 f"register: unexpected argument {args[i]!r}")
+
+    if not alias:
+        halt(None, "usage",
+             "register requires --alias <name>")
+    if not workspace:
+        halt(None, "usage",
+             "register requires --workspace <path> (informational: where the"
+             " project source lives)")
+
+    ws = Path(workspace).resolve()
+    if not ws.is_dir():
+        halt(None, "register_failed",
+             f"workspace {workspace!r} is not an existing directory")
+
+    db = CentralDB()
+    try:
+        try:
+            db.register_client(alias, str(ws), note)
+        except ClientExistsError as e:
+            halt(None, "register_failed", str(e))
+        print(f"register: client {alias!r} -> {ws}")
+        print(f"  next: mcp-bridge register-server --alias {alias} "
+              f"--server <name> --command <cmd>")
+    finally:
+        db.close()
+
+
+def cmd_register_server(args: list[str]) -> None:
+    """mcp-bridge register-server --alias <name> --server <server>
+        --command <cmd> [--expected-version <ver>]
+
+    Registers a server for a client. Caller-specific by design: a complex
+    server's spawn command can carry project state, so the bridge cannot
+    know which parts are portable.
+    """
+    from mcp_bridge.central_db import (CentralDB, ClientNotFoundError,
+                                       ServerExistsError, ServersDB)
+
+    alias: Optional[str] = None
+    name: Optional[str] = None
+    command: Optional[list[str]] = None
+    expected_version: Optional[str] = None
+
+    i = 0
+    while i < len(args):
+        if args[i] == "--alias" and i + 1 < len(args):
+            alias = args[i + 1]; i += 2
+        elif args[i] == "--server" and i + 1 < len(args):
+            name = args[i + 1]; i += 2
+        elif args[i] == "--command" and i + 1 < len(args):
+            # Accept a JSON array, or a bare command string split on spaces.
+            raw = args[i + 1]
+            try:
+                parsed = json.loads(raw)
+                if not isinstance(parsed, list):
+                    raise ValueError
+                command = parsed
+            except (json.JSONDecodeError, ValueError):
+                command = [raw]
+            i += 2
+        elif args[i] == "--expected-version" and i + 1 < len(args):
+            expected_version = args[i + 1]; i += 2
+        else:
+            halt(None, "usage",
+                 f"register-server: unexpected argument {args[i]!r}")
+
+    if not alias:
+        halt(None, "usage", "register-server requires --alias <name>")
+    if not name:
+        halt(None, "usage", "register-server requires --server <name>")
+    if not command:
+        halt(None, "usage",
+             "register-server requires --command <cmd> (JSON array or a"
+             " bare command string)")
+
+    db = CentralDB()
+    srv_db: Optional[ServersDB] = None
+    try:
+        try:
+            db.require_client(alias)
+        except ClientNotFoundError as e:
+            halt(None, "register_server_failed", str(e))
+        srv_db = ServersDB(alias)
+        try:
+            srv_db.register_server(name, command, expected_version)
+        except ServerExistsError as e:
+            halt(None, "register_server_failed", str(e))
+        finally:
+            srv_db.close()
+        print(f"register-server: {name!r} registered for alias {alias!r}")
+        print(f"  command: {command}")
+        if expected_version:
+            print(f"  expected_version: {expected_version}")
+        print(f"  next: mcp-bridge --alias {alias} {name} list")
+    finally:
+        db.close()
+
+
+def cmd_clients_list(_args: list[str]) -> None:
+    """mcp-bridge clients list — read-only view of registered clients."""
+    from mcp_bridge.central_db import CentralDB
+
+    db = CentralDB()
+    try:
+        clients = db.list_clients()
+        if not clients:
+            print("no clients registered.")
+            print("  register one: mcp-bridge register --alias <name>"
+                  " --workspace <path>")
+            return
+        print(f"{'ALIAS':20} {'WORKSPACE':50} NOTE")
+        for c in clients:
+            print(f"{c['alias']:20} {c['workspace']:50} {c['note'] or ''}")
+    finally:
+        db.close()
+
+
+def cmd_servers_list(args: list[str]) -> None:
+    """mcp-bridge servers list --alias <name> — read-only view of a
+    client's servers."""
+    from mcp_bridge.central_db import (CentralDB, ClientNotFoundError,
+                                       ServersDB)
+
+    alias: Optional[str] = None
+    i = 0
+    while i < len(args):
+        if args[i] == "--alias" and i + 1 < len(args):
+            alias = args[i + 1]; i += 2
+        else:
+            halt(None, "usage",
+                 f"servers list: unexpected argument {args[i]!r}")
+
+    if not alias:
+        halt(None, "usage", "servers list requires --alias <name>")
+
+    db = CentralDB()
+    srv_db: Optional[ServersDB] = None
+    try:
+        try:
+            db.require_client(alias)
+        except ClientNotFoundError as e:
+            halt(None, "servers_list_failed", str(e))
+        srv_db = ServersDB(alias)
+        servers = srv_db.list_servers()
+        if not servers:
+            print(f"no servers registered for alias {alias!r}.")
+            print(f"  register one: mcp-bridge register-server --alias {alias}"
+                  " --server <name> --command <cmd>")
+            return
+        print(f"{'SERVER':20} {'EXPECTED':12} {'SUCCESS_LOG':12} COMMAND")
+        for s in servers:
+            print(f"{s['name']:20} {s['expected_version'] or '-':12}"
+                  f" {str(s['success_logging']):12} {s['command']}")
+    finally:
+        db.close()
+        if srv_db is not None:
+            srv_db.close()
+
+
 # ---------------------------------------------------------------- main
+
+USAGE = """usage:
+  mcp-bridge register --alias <name> --workspace <path> [--note <text>]
+  mcp-bridge register-server --alias <name> --server <name> --command <cmd>
+                             [--expected-version <ver>]
+  mcp-bridge clients list
+  mcp-bridge servers list --alias <name>
+  mcp-bridge --alias <name> <server> <ping|list|call|batch|generate> [args]
+
+  --alias is REQUIRED on every server invocation. There is no CWD fallback:
+  register a client, or the bridge halts.
+
+  (optional) --timeout SECONDS   per-call timeout, default 120
+  (optional) --result-file PATH  write each call's result text to PATH as
+                                 UTF-8 (corruption-free readback)
+"""
+
+# Management verbs: they do not take --alias (except `servers list`).
+MANAGEMENT_VERBS = {"register", "register-server", "clients", "servers"}
+
+_MANAGEMENT_HANDLERS = {
+    "register": cmd_register,
+    "register-server": cmd_register_server,
+    "clients": cmd_clients_list,
+    "servers": cmd_servers_list,
+}
+
 
 def main(argv: list[str]) -> None:
     args = argv[1:]
     if not args:
-        halt(None, "usage",
-             "usage: bridge.py <server> <ping|list|call|batch> [args]")
+        halt(None, "usage", USAGE)
 
-    server_name = args[0]
-    timeout = DEFAULT_TIMEOUT
-    result_file: Optional[str] = None
-
-    # --timeout flag (exact string, operational not an argument).
-    rest = args[1:]
-    if rest and rest[0] == "--timeout":
-        if len(rest) < 2:
-            halt(None, "usage", "--timeout requires a value")
-        try:
-            timeout = float(rest[1])
-        except ValueError:
-            halt(None, "usage", f"--timeout value is not a number: {rest[1]!r}")
-        rest = rest[2:]
-
-    # --result-file flag (exact string): write each call's result text to a
-    # file as UTF-8, a corruption-free readback path for callers whose
-    # harness decodes stdout with a non-UTF-8 codepage.
-    if rest and rest[0] == "--result-file":
-        if len(rest) < 2:
-            halt(None, "usage", "--result-file requires a value")
-        result_file = rest[1]
-        rest = rest[2:]
-
-    registry = load_registry(WORKSPACE / "servers.json")
-    entry = resolve_server(registry, server_name)
-
-    # Wirelog opens BEFORE anything else — evidence before action.
-    wire_path = WORKSPACE / "wirelogs" / f"{server_name}.db"
-    session_id = f"{int(time.time())}-{os.getpid()}"
-    try:
-        wire = Wirelog(wire_path, server_name, session_id)
-    except Exception as e:
-        halt(None, "wirelog_open_failed",
-             f"cannot open wirelog {wire_path}: {e} — refusing to run")
-
-    wire.event("command", detail={"argv": argv[1:], "server": server_name,
-                                  "timeout": timeout})
-
-    if not rest:
-        halt(wire, "usage", "missing verb; expected ping|list|call|batch")
-    verb = rest[0]
-
-    # Verb whitelist: exact strings. Report-only near-miss hint.
-    if verb not in VERBS:
-        hint = ""
-        stripped = verb.strip()
-        if stripped in VERBS:
-            hint = f"; note: trailing/leading whitespace — {stripped!r} would match"
-        halt(wire, "unknown_verb",
-             f"verb {verb!r} is not one of {sorted(VERBS)}{hint}")
-
-    # Load server config.
-    cmd = entry.get("command")
-    if not isinstance(cmd, list) or not cmd:
-        halt(wire, "registry_malformed",
-             f"server {server_name!r} has no valid 'command' list")
-    expected_version = entry.get("expected_version")
-    allowlist_path = entry.get("allowlist_path")
-    schema_registry_path = entry.get("schema_registry_path")
-    auto_delete = entry.get("auto_delete", {"default": True, "tools": []})
-
-    if not allowlist_path:
-        halt(wire, "registry_malformed",
-             f"server {server_name!r} has no 'allowlist_path' — refusing to run")
-    if not schema_registry_path:
-        halt(wire, "registry_malformed",
-             f"server {server_name!r} has no 'schema_registry_path' — refusing to run")
-
-    # Lazy-load the gates. `list` generates the evidence that import reads;
-    # `ping` is a connection check. Only `call`/`batch` gate on the
-    # allowlist and schema registry.
-    allowlist: Optional[list[str]] = None
-    schema_registry: Optional[SchemaRegistry] = None
-    if verb in ("call", "batch"):
-        allowlist = load_allowlist(WORKSPACE / allowlist_path)
-        schema_registry = SchemaRegistry(WORKSPACE / schema_registry_path)
-
-    # Pre-flight structural validation for batch: catch obvious mistakes
-    # in the ops file BEFORE spawning the server. Reports ALL problems at
-    # once. Structural sanity only — no schema checking, no allowlist gate
-    # (those remain per-step at execution time).
-    if verb == "batch":
-        if len(rest) < 2:
-            halt(wire, "usage", "batch <ops_file.json>")
-        assert allowlist is not None
-        preflight_validate_batch(wire, rest[1], allowlist)
-
-    # `generate` dispatches to the sibling generator module. It reads the
-    # wirelog's tools_listed evidence — no server connection needed. Dispatch
-    # here, before spawn, so the bridge never launches a server for it.
-    if verb == "generate":
-        from mcp_bridge.generate_shims import generate as _generate
-        if len(rest) < 2:
-            halt(wire, "usage",
-                 "generate --out DIR  (--out is required; no default)")
-        # Parse --out from the remaining args.
-        out_dir: Optional[Path] = None
-        gen_args = rest[1:]
-        if "--out" in gen_args:
-            idx = gen_args.index("--out")
-            if idx + 1 >= len(gen_args):
-                halt(wire, "usage", "--out requires a value")
-            out_dir = Path(gen_args[idx + 1])
-        else:
-            halt(wire, "usage",
-                 "generate requires --out DIR (no default; shims are written "
-                 "only where you point them)")
-        written = _generate(server_name, out_dir)
-        print(f"generate: wrote {len(written)} file(s) to {out_dir}")
-        for w in written:
-            print(f"  {w}")
-        wire.close()
+    # -- Management verbs: no --alias, no server, no wirelog. -------------
+    if args[0] in MANAGEMENT_VERBS:
+        mgmt = args[0]
+        sub = args[1:]
+        if mgmt == "clients":
+            if not sub or sub[0] != "list":
+                halt(None, "usage", "usage: mcp-bridge clients list")
+            cmd_clients_list(sub[1:])
+            return
+        if mgmt == "servers":
+            if not sub or sub[0] != "list":
+                halt(None, "usage",
+                     "usage: mcp-bridge servers list --alias <name>")
+            cmd_servers_list(sub[1:])
+            return
+        _MANAGEMENT_HANDLERS[mgmt](sub)
         return
 
-    # Spawn + handshake.
-    client = McpClient(wire, cmd, timeout)
-    version = client.initialize()
+    # -- Server invocation: --alias is mandatory. -------------------------
+    if "--alias" not in args:
+        halt(None, "usage",
+             "--alias is required on every server invocation (no CWD"
+             " fallback). Register a client first:\n"
+             "  mcp-bridge register --alias <name> --workspace <path>\n\n"
+             + USAGE)
 
-    # Version pinning: a mismatch is a warning, never silently ignored.
-    if expected_version and version != expected_version:
-        wire.event("version_mismatch", outcome="warn",
-                   detail={"expected": expected_version, "actual": version})
-        print(f"mcp-bridge: WARNING — server version {version!r} != "
-              f"expected {expected_version!r} (evidence may span versions)",
-              file=sys.stderr)
+    idx = args.index("--alias")
+    if idx + 1 >= len(args):
+        halt(None, "usage", "--alias requires a value")
+    alias = args[idx + 1]
+    # Drop both the flag and its value; keep everything else in order.
+    rest_args = args[:idx] + args[idx + 2:]
 
+    from mcp_bridge.central_db import (CentralDB, ClientNotFoundError,
+                                       ServersDB)
+
+    db = CentralDB()
+    srv_db: Optional[ServersDB] = None
     try:
-        if verb == "ping":
-            cmd_ping(client, wire)
-        elif verb == "list":
-            cmd_list(client, wire, server_name)
-        elif verb == "call":
-            if len(rest) < 3:
-                halt(wire, "usage", "call <tool_name> <args_file.json>")
-            assert allowlist is not None and schema_registry is not None
-            cmd_call(client, wire, server_name, allowlist, schema_registry,
-                     auto_delete, rest[1], rest[2], result_file)
-        elif verb == "batch":
+        try:
+            client_rec = db.require_client(alias)
+        except ClientNotFoundError as e:
+            halt(None, "unknown_alias", str(e))
+
+        if not rest_args:
+            halt(None, "usage",
+                 f"usage: mcp-bridge --alias {alias} <server> "
+                 "<ping|list|call|batch|generate> [args]")
+
+        server_name = rest_args[0]
+        srv_db = ServersDB(alias)
+        try:
+            entry = srv_db.require_server(server_name)
+        except Exception as e:
+            halt(None, "unknown_server", str(e))
+
+        timeout = DEFAULT_TIMEOUT
+        result_file: Optional[str] = None
+
+        # Operational flags (exact strings, not arguments).
+        rest = rest_args[1:]
+        while rest and rest[0] in ("--timeout", "--result-file"):
+            if rest[0] == "--timeout":
+                if len(rest) < 2:
+                    halt(None, "usage", "--timeout requires a value")
+                try:
+                    timeout = float(rest[1])
+                except ValueError:
+                    halt(None, "usage",
+                         f"--timeout value is not a number: {rest[1]!r}")
+                rest = rest[2:]
+            elif rest[0] == "--result-file":
+                if len(rest) < 2:
+                    halt(None, "usage", "--result-file requires a value")
+                result_file = rest[1]
+                rest = rest[2:]
+
+        cmd = entry["command"]
+        expected_version = entry["expected_version"]
+        auto_delete = entry["auto_delete"] or {"default": True, "tools": []}
+        # Success logging: default OFF. Healthy-path events are not recorded
+        # unless explicitly toggled on. The mechanism exists; the default
+        # keeps the everyday log small.
+        verbose = entry["success_logging"]
+
+        # Paths: all bridge-central, keyed by (alias, server). Never in the
+        # project repo.
+        from mcp_bridge.central_db import (client_allowlist_path,
+                                           client_wirelog_path)
+        wire_path = client_wirelog_path(alias, server_name)
+        allowlist_file = client_allowlist_path(alias, server_name)
+
+        # Wirelog opens BEFORE anything else — evidence before action.
+        session_id = f"{int(time.time())}-{os.getpid()}"
+        try:
+            wire = Wirelog(wire_path, server_name, session_id,
+                           verbose=verbose)
+        except Exception as e:
+            halt(None, "wirelog_open_failed",
+                 f"cannot open wirelog {wire_path}: {e} — refusing to run")
+
+        wire.event("command", detail={"argv": argv[1:], "alias": alias,
+                                      "server": server_name,
+                                      "timeout": timeout})
+
+        if not rest:
+            halt(wire, "usage",
+                 f"usage: mcp-bridge --alias {alias} {server_name} "
+                 "<ping|list|call|batch|generate> [args]")
+        verb = rest[0]
+
+        # Verb whitelist: exact strings. Report-only near-miss hint.
+        if verb not in VERBS:
+            hint = ""
+            stripped = verb.strip()
+            if stripped in VERBS:
+                hint = (f"; note: trailing/leading whitespace — {stripped!r}"
+                        f" would match")
+            halt(wire, "unknown_verb",
+                 f"verb {verb!r} is not one of {sorted(VERBS)}{hint}")
+
+        # Lazy-load the gates. `list` generates the evidence that import
+        # reads; `ping` is a connection check. Only `call`/`batch` gate on
+        # the allowlist and schema registry.
+        allowlist: Optional[list[str]] = None
+        schema_registry: Optional[SchemaRegistry] = None
+        if verb in ("call", "batch"):
+            try:
+                allowlist = load_allowlist(allowlist_file)
+            except GateError as e:
+                halt(wire, "allowlist_missing", str(e)
+                     + f"\n  Seed it: mcp-bridge-import --alias {alias}"
+                       f" {server_name}")
+            from mcp_bridge.central_db import shape_registry_db_path
+            schema_registry = SchemaRegistry(shape_registry_db_path(),
+                                             server_name)
+
+        # Pre-flight structural validation for batch.
+        if verb == "batch":
             if len(rest) < 2:
                 halt(wire, "usage", "batch <ops_file.json>")
-            assert allowlist is not None and schema_registry is not None
-            cmd_batch(client, wire, server_name, allowlist, schema_registry,
-                      auto_delete, rest[1], result_file)
+            assert allowlist is not None
+            preflight_validate_batch(wire, rest[1], allowlist)
+
+        # `generate` dispatches to the sibling generator module. It reads the
+        # wirelog's tools_listed evidence — no server connection needed.
+        if verb == "generate":
+            from mcp_bridge.generate_shims import generate as _generate
+            if len(rest) < 2:
+                halt(wire, "usage",
+                     "generate --out DIR  (--out is required; no default)")
+            out_dir: Optional[Path] = None
+            gen_args = rest[1:]
+            if "--out" in gen_args:
+                gidx = gen_args.index("--out")
+                if gidx + 1 >= len(gen_args):
+                    halt(wire, "usage", "--out requires a value")
+                out_dir = Path(gen_args[gidx + 1])
+            else:
+                halt(wire, "usage",
+                     "generate requires --out DIR (no default; shims are"
+                     " written only where you point them)")
+            written = _generate(alias, server_name, out_dir)
+            print(f"generate: wrote {len(written)} file(s) to {out_dir}")
+            for w in written:
+                print(f"  {w}")
+            wire.close()
+            return
+
+        # Spawn + handshake.
+        client = McpClient(wire, cmd, timeout)
+        version = client.initialize()
+
+        # Version pinning: a mismatch is a warning, never silently ignored.
+        if expected_version and version != expected_version:
+            wire.event("version_mismatch", outcome="warn",
+                       detail={"expected": expected_version,
+                               "actual": version})
+            print(f"mcp-bridge: WARNING — server version {version!r} != "
+                  f"expected {expected_version!r} (evidence may span versions)",
+                  file=sys.stderr)
+
+        try:
+            if verb == "ping":
+                cmd_ping(client, wire)
+            elif verb == "list":
+                cmd_list(client, wire, server_name)
+            elif verb == "call":
+                if len(rest) < 3:
+                    halt(wire, "usage", "call <tool_name> <args_file.json>")
+                assert allowlist is not None and schema_registry is not None
+                cmd_call(client, wire, server_name, allowlist, schema_registry,
+                         auto_delete, rest[1], rest[2], result_file)
+            elif verb == "batch":
+                if len(rest) < 2:
+                    halt(wire, "usage", "batch <ops_file.json>")
+                assert allowlist is not None and schema_registry is not None
+                cmd_batch(client, wire, server_name, allowlist, schema_registry,
+                          auto_delete, rest[1], result_file)
+        finally:
+            client.close()
+            if schema_registry is not None:
+                schema_registry.close()
+            wire.close()
     finally:
-        client.close()
-        if schema_registry is not None:
-            schema_registry.close()
-        wire.close()
+        db.close()
+        if srv_db is not None:
+            srv_db.close()
 
 
 if __name__ == "__main__":

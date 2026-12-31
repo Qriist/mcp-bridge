@@ -13,21 +13,28 @@ Design (settled 2026-12-31, user rulings):
 - Pointers are verified to resolve before use; the resolved shape hash is
   pinned into the wirelog at validation time.
 
-Storage layout: one SQLite file per server, two tables:
+SHARED across all clients (user ruling 2026-12-31): this is the one artifact
+that spans clients. It is safe to share because the key is
+(server, tool, version) — version is in the key, so two clients on different
+server versions point at different shapes and never collide. Dedup works
+ACROSS clients: identical shapes from any caller collapse to one body.
+
+Storage layout: one SQLite database, two tables:
   shapes   — the deduplicated shape bodies (shape_sha512 PRIMARY KEY, body)
-  registry — per-tool, per-version pointer rows (tool, version -> shape)
+  registry — per-server, per-tool, per-version pointer rows
 """
 
 from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from pathlib import Path
 from typing import Any, Optional
 
 from mcp_bridge.wirelog import canonical_bytes, sha512_of
 
-REGISTRY_SCHEMA_VERSION = 1
+REGISTRY_SCHEMA_VERSION = 2
 
 _DDL = """
 CREATE TABLE IF NOT EXISTS shapes (
@@ -38,13 +45,16 @@ CREATE TABLE IF NOT EXISTS shapes (
 );
 
 CREATE TABLE IF NOT EXISTS registry (
+    server       TEXT NOT NULL,
     tool         TEXT NOT NULL,
     version      TEXT NOT NULL,
     shape_sha512 TEXT NOT NULL,
     imported_at  REAL NOT NULL,
-    PRIMARY KEY (tool, version),
+    PRIMARY KEY (server, tool, version),
     FOREIGN KEY (shape_sha512) REFERENCES shapes(shape_sha512)
 );
+
+CREATE INDEX IF NOT EXISTS idx_registry_server ON registry(server);
 """
 
 
@@ -53,7 +63,11 @@ class SchemaRegistryError(RuntimeError):
 
 
 class SchemaRegistry:
-    def __init__(self, path: Path):
+    """SHARED schema registry spanning all clients, keyed by
+    (server, tool, version)."""
+
+    def __init__(self, path: Path, server: str):
+        self.server = server
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(str(self.path), timeout=5.0)
@@ -73,7 +87,8 @@ class SchemaRegistry:
     # -- import ------------------------------------------------------------
 
     def import_tool(self, tool: str, version: str, schema: Any) -> str:
-        """Register (tool, version) -> shape, accumulating and deduplicating.
+        """Register (server, tool, version) -> shape, accumulating and
+        deduplicating across all clients.
 
         Returns the shape_sha512 pointer. Identical shapes collapse to one
         body; a changed shape gets its own body and the version points at it.
@@ -90,15 +105,15 @@ class SchemaRegistry:
         self._conn.execute(
             "INSERT OR IGNORE INTO shapes (shape_sha512, body, imported_at, source_version)"
             " VALUES (?,?,?,?)",
-            (shape_sha, body, __import__("time").time(), version))
+            (shape_sha, body, time.time(), version))
 
-        # Accumulate: the registry is a pointer per (tool, version). An
+        # Accumulate: the registry is a pointer per (server, tool, version). An
         # existing pointer for the same version is overwritten ONLY if the
         # shape changed — merge means accumulate, never silently drop.
         self._conn.execute(
-            "INSERT OR REPLACE INTO registry (tool, version, shape_sha512, imported_at)"
-            " VALUES (?,?,?,?)",
-            (tool, version, shape_sha, __import__("time").time()))
+            "INSERT OR REPLACE INTO registry (server, tool, version, shape_sha512, imported_at)"
+            " VALUES (?,?,?,?,?)",
+            (self.server, tool, version, shape_sha, time.time()))
         self._conn.commit()
 
         # Invalidate the lazy cache for this tool so the next call reloads.
@@ -109,31 +124,36 @@ class SchemaRegistry:
 
     def registered_versions(self, tool: str) -> list[str]:
         rows = self._conn.execute(
-            "SELECT version FROM registry WHERE tool=? ORDER BY version",
-            (tool,)).fetchall()
+            "SELECT version FROM registry WHERE server=? AND tool=? "
+            "ORDER BY version",
+            (self.server, tool)).fetchall()
         return [r[0] for r in rows]
 
     def get_shape(self, tool: str, version: str) -> Any:
-        """Resolve (tool, version) -> parsed schema. Fail-closed: an
+        """Resolve (server, tool, version) -> parsed schema. Fail-closed: an
         unregistered tool or version is a loud halt, never a fallback.
         The pointer is verified to resolve before use.
         """
-        if tool in self._tool_cache and self._tool_cache[tool] == version:
-            shape_sha = self._tool_cache[tool]
+        cache_key = f"{tool}@{version}"
+        if cache_key in self._tool_cache:
+            shape_sha = self._tool_cache[cache_key]
             body = self._shape_cache.get(shape_sha)
             if body is not None:
                 return body
 
         row = self._conn.execute(
-            "SELECT shape_sha512 FROM registry WHERE tool=? AND version=?",
-            (tool, version)).fetchone()
+            "SELECT shape_sha512 FROM registry WHERE server=? AND tool=? "
+            "AND version=?",
+            (self.server, tool, version)).fetchone()
         if row is None:
             known = self.registered_versions(tool)
             if not known:
                 raise SchemaRegistryError(
-                    f"tool {tool!r} has no registered schema at any version")
+                    f"tool {tool!r} has no registered schema for server "
+                    f"{self.server!r} at any version")
             raise SchemaRegistryError(
-                f"tool {tool!r} has no registered schema for version {version!r};"
+                f"tool {tool!r} has no registered schema for server "
+                f"{self.server!r} version {version!r};"
                 f" registered versions: {known}")
 
         shape_sha = row[0]
@@ -141,16 +161,17 @@ class SchemaRegistry:
             "SELECT body FROM shapes WHERE shape_sha512=?", (shape_sha,)).fetchone()
         if srow is None:
             raise SchemaRegistryError(
-                f"dangling pointer: registry ({tool!r}, {version!r}) -> "
-                f"{shape_sha} but no shape body stored")
+                f"dangling pointer: registry ({self.server!r}, {tool!r}, "
+                f"{version!r}) -> {shape_sha} but no shape body stored")
 
         body = json.loads(srow[0])
         self._shape_cache[shape_sha] = body
-        self._tool_cache[tool] = version
+        self._tool_cache[cache_key] = version
         return body
 
     def shape_sha_for(self, tool: str, version: str) -> Optional[str]:
         row = self._conn.execute(
-            "SELECT shape_sha512 FROM registry WHERE tool=? AND version=?",
-            (tool, version)).fetchone()
+            "SELECT shape_sha512 FROM registry WHERE server=? AND tool=? "
+            "AND version=?",
+            (self.server, tool, version)).fetchone()
         return row[0] if row else None
