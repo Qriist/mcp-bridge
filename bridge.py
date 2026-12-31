@@ -461,7 +461,36 @@ def cmd_call(client: McpClient, wire: Wirelog, server: str,
     if _auto_delete_enabled(auto_delete, tool):
         prune_args_file(wire, args_path, tool)
 
-    print(f"call: ok ({tool})")
+    # Surface the tool's output. The wirelog records it; the caller needs
+    # it too — a read operation's result IS the point of the call.
+    _print_result(tool, content)
+
+
+def _print_result(tool: str, content: Any) -> None:
+    """Print a tool's response content to stdout. Content is a list of
+    {type, text} blocks per the MCP tools/call result shape.
+
+    stdout is forced to UTF-8: the Windows console default (cp1252) would
+    mangle non-ASCII server output, and this bridge's job is to show what
+    the server actually said. The wirelog is the byte-faithful witness;
+    this is the human-facing rendering, and it must not corrupt it.
+    """
+    if isinstance(content, list):
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "text":
+                _print_text(block.get("text", ""))
+    elif isinstance(content, str):
+        _print_text(content)
+
+
+def _print_text(text: str) -> None:
+    """Write text to stdout as UTF-8, bypassing the console codepage."""
+    try:
+        sys.stdout.buffer.write(text.encode("utf-8") + b"\n")
+        sys.stdout.buffer.flush()
+    except (AttributeError, OSError):
+        # Fallback: stdout has no buffer (e.g. redirected in some harnesses).
+        print(text)
 
 
 def cmd_batch(client: McpClient, wire: Wirelog, server: str,
@@ -527,6 +556,7 @@ def cmd_batch(client: McpClient, wire: Wirelog, server: str,
 
         wire.event("batch_step_ok", tool=tool, outcome="ok",
                    detail={"step": i, "total": total})
+        _print_result(tool, content)
         if args_path is not None:
             pruned_paths.append((tool, args_path))
 
