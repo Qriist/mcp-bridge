@@ -1333,6 +1333,7 @@ def main(argv: list[str]) -> None:
         timeout = DEFAULT_TIMEOUT
         result_file: Optional[str] = None
         require_emit = False
+        strict_version = False
 
         # Operational flags (exact strings, not arguments). They may appear
         # anywhere in the argument list — generated shims group them between
@@ -1366,6 +1367,14 @@ def main(argv: list[str]) -> None:
                 # Resolved NOW, at startup — fail fast before any work,
                 # rather than at failure time when the artifact matters.
                 require_emit = True
+                i += 1
+                continue
+            if tok == "--strict-version":
+                # Opt-in strict version-pin enforcement (issue #5): a version
+                # mismatch HALTS instead of warning. Default remains
+                # warning-only; this is for forensic/reproducibility contexts
+                # where evidence must not span versions.
+                strict_version = True
                 i += 1
                 continue
             rest.append(tok)
@@ -1492,11 +1501,20 @@ def main(argv: list[str]) -> None:
                            server=server_name)
         version = client.initialize()
 
-        # Version pinning: a mismatch is a warning, never silently ignored.
+        # Version pinning: a mismatch is a warning by default, never silently
+        # ignored. With --strict-version (issue #5) it HALTS: forensic and
+        # reproducibility contexts require that evidence not span versions.
         if expected_version and version != expected_version:
-            wire.event("version_mismatch", outcome="warn",
+            outcome = "halt" if strict_version else "warn"
+            wire.event("version_mismatch", outcome=outcome,
                        detail={"expected": expected_version,
-                               "actual": version})
+                               "actual": version,
+                               "strict": strict_version})
+            if strict_version:
+                halt(wire, "version_mismatch",
+                     f"server version {version!r} != expected "
+                     f"{expected_version!r} (--strict-version: evidence must "
+                     f"not span versions)")
             print(f"mcp-bridge: WARNING — server version {version!r} != "
                   f"expected {expected_version!r} (evidence may span versions)",
                   file=sys.stderr)

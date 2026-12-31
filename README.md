@@ -152,6 +152,11 @@ mcp-bridge --alias myproject uuid_md generate --out shims/
 - `--result-file PATH` — write each call's result text to PATH as UTF-8. In
   batch, each step writes to `PATH.<step>` unless the op carries its own
   `result_file`.
+- `--require-emit-payload` — assert (at startup) that this alias's
+  emit-payload registration is satisfiable. Used by generated shims.
+- `--strict-version` — a version-pin mismatch **halts** instead of warning.
+  Opt-in, for forensic and reproducibility contexts where evidence must not
+  span versions. Default behavior is unchanged (warn and proceed).
 
 ## Recording policy
 
