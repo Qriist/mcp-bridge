@@ -845,5 +845,97 @@ class TestSharedSchemaRegistry(unittest.TestCase):
             r.close()
 
 
+# ---------------------------------------------------------------- deregister
+
+class TestDeregister(unittest.TestCase):
+    """deregister removes a registration (server or client), halting loudly
+    on an unknown target. It does NOT delete runtime artifacts — evidence is
+    not something the bridge deletes on request."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self._orig_home = os.environ.get("MCP_BRIDGE_HOME")
+        os.environ["MCP_BRIDGE_HOME"] = self.tmp
+
+    def tearDown(self):
+        if self._orig_home is None:
+            os.environ.pop("MCP_BRIDGE_HOME", None)
+        else:
+            os.environ["MCP_BRIDGE_HOME"] = self._orig_home
+
+    def test_remove_server(self):
+        from mcp_bridge.central_db import CentralDB, ServersDB
+        db = CentralDB()
+        try:
+            db.register_client("alice", "F:/x")
+            srv = ServersDB("alice")
+            try:
+                srv.register_server("uuid_md", ["uuid-md-mcp"])
+            finally:
+                srv.close()
+        finally:
+            db.close()
+
+        # Deregister the server.
+        bridge.cmd_deregister(["--alias", "alice", "--server", "uuid_md"])
+
+        srv = ServersDB("alice")
+        try:
+            self.assertIsNone(srv.get_server("uuid_md"))
+        finally:
+            srv.close()
+        # The client registration survives.
+        db = CentralDB()
+        try:
+            self.assertIsNotNone(db.get_client("alice"))
+        finally:
+            db.close()
+
+    def test_remove_client(self):
+        from mcp_bridge.central_db import CentralDB
+        db = CentralDB()
+        try:
+            db.register_client("alice", "F:/x")
+        finally:
+            db.close()
+
+        bridge.cmd_deregister(["--alias", "alice"])
+
+        db = CentralDB()
+        try:
+            self.assertIsNone(db.get_client("alice"))
+        finally:
+            db.close()
+
+    def test_unknown_server_halts(self):
+        from mcp_bridge.central_db import CentralDB
+        db = CentralDB()
+        try:
+            db.register_client("alice", "F:/x")
+        finally:
+            db.close()
+        with self.assertRaises(SystemExit):
+            bridge.cmd_deregister(["--alias", "alice", "--server", "nope"])
+
+    def test_unknown_alias_halts(self):
+        with self.assertRaises(SystemExit):
+            bridge.cmd_deregister(["--alias", "nobody"])
+
+    def test_missing_alias_halts(self):
+        with self.assertRaises(SystemExit):
+            bridge.cmd_deregister([])
+
+    def test_whitespace_alias_does_not_match(self):
+        # Literal strict ==: "alice " must not match "alice".
+        from mcp_bridge.central_db import CentralDB
+        db = CentralDB()
+        try:
+            db.register_client("alice", "F:/x")
+        finally:
+            db.close()
+        with self.assertRaises(SystemExit):
+            bridge.cmd_deregister(["--alias", "alice "])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

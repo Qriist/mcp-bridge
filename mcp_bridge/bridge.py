@@ -948,12 +948,78 @@ def cmd_servers_list(args: list[str]) -> None:
             srv_db.close()
 
 
+def cmd_deregister(args: list[str]) -> None:
+    """mcp-bridge deregister --alias <name> [--server <server>]
+
+    Removes a server registration (--server), or the whole client
+    registration if --server is omitted. Literal strict == on both. Halts
+    loudly if the target is not registered — no silent no-op.
+
+    NOTE: this removes the REGISTRATION only. The per-caller runtime
+    artifacts (wirelogs, allowlists) under ~/.mcp-bridge/clients/<alias>/
+    are evidence and are NOT deleted by this command — evidence is not
+    something the bridge deletes on request. Remove those deliberately, if
+    at all.
+    """
+    from mcp_bridge.central_db import (CentralDB, ClientNotFoundError,
+                                       ServersDB, ServerNotFoundError)
+
+    alias: Optional[str] = None
+    server: Optional[str] = None
+
+    i = 0
+    while i < len(args):
+        if args[i] == "--alias" and i + 1 < len(args):
+            alias = args[i + 1]; i += 2
+        elif args[i] == "--server" and i + 1 < len(args):
+            server = args[i + 1]; i += 2
+        else:
+            halt(None, "usage",
+                 f"deregister: unexpected argument {args[i]!r}")
+
+    if not alias:
+        halt(None, "usage", "deregister requires --alias <name>")
+
+    db = CentralDB()
+    srv_db: Optional[ServersDB] = None
+    try:
+        try:
+            db.require_client(alias)
+        except ClientNotFoundError as e:
+            halt(None, "deregister_failed", str(e))
+
+        if server is None:
+            db.remove_client(alias)
+            print(f"deregister: client {alias!r} removed")
+            print(f"  NOTE: runtime artifacts under"
+                  f" ~/.mcp-bridge/clients/{alias}/ were NOT deleted"
+                  f" (evidence is not deleted on request).")
+        else:
+            srv_db = ServersDB(alias)
+            try:
+                srv_db.remove_server(server)
+            except ServerNotFoundError as e:
+                halt(None, "deregister_failed", str(e))
+            finally:
+                srv_db.close()
+                srv_db = None
+            print(f"deregister: server {server!r} removed from alias"
+                  f" {alias!r}")
+            print(f"  NOTE: its wirelog and allowlist under"
+                  f" ~/.mcp-bridge/clients/{alias}/ were NOT deleted.")
+    finally:
+        db.close()
+        if srv_db is not None:
+            srv_db.close()
+
+
 # ---------------------------------------------------------------- main
 
 USAGE = """usage:
   mcp-bridge register --alias <name> --workspace <path> [--note <text>]
   mcp-bridge register-server --alias <name> --server <name> --command <cmd>
                              [--expected-version <ver>]
+  mcp-bridge deregister --alias <name> [--server <server>]
   mcp-bridge clients list
   mcp-bridge servers list --alias <name>
   mcp-bridge --alias <name> <server> <ping|list|call|batch|generate> [args]
@@ -967,11 +1033,13 @@ USAGE = """usage:
 """
 
 # Management verbs: they do not take --alias (except `servers list`).
-MANAGEMENT_VERBS = {"register", "register-server", "clients", "servers"}
+MANAGEMENT_VERBS = {"register", "register-server", "deregister",
+                    "clients", "servers"}
 
 _MANAGEMENT_HANDLERS = {
     "register": cmd_register,
     "register-server": cmd_register_server,
+    "deregister": cmd_deregister,
     "clients": cmd_clients_list,
     "servers": cmd_servers_list,
 }

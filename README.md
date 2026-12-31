@@ -14,7 +14,7 @@ This gives you three commands:
 
 - `mcp-bridge` — the bridge itself (verbs: `ping`, `list`, `call`, `batch`,
   `generate`, plus the management verbs `register`, `register-server`,
-  `clients list`, `servers list`)
+  `deregister`, `clients list`, `servers list`)
 - `mcp-bridge-import` — seeds the allowlist and schema registry for a server
 - `mcp-bridge-generate-shims` — emits best-effort CLI shim templates for a
   server's tools, each paired with its verbatim source schema. Also available
@@ -75,6 +75,21 @@ Inspect what you've registered:
 mcp-bridge clients list
 mcp-bridge servers list --alias myproject
 ```
+
+Remove a registration when you no longer need it:
+
+```bash
+# Remove one server
+mcp-bridge deregister --alias myproject --server uuid_md
+
+# Remove the whole client
+mcp-bridge deregister --alias myproject
+```
+
+`deregister` removes the **registration only**. The per-caller runtime
+artifacts — wirelogs and allowlists under `~/.mcp-bridge/clients/<alias>/` —
+are evidence, and the bridge does not delete evidence on request. Remove
+those deliberately, if at all.
 
 ## Usage
 
