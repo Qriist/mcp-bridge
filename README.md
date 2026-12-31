@@ -293,7 +293,24 @@ this is the path. Do not trust stdout decoding.)
 **Batch.** `mcp-bridge --alias <alias> <server> batch <ops_file.json>` runs
 ordered steps and aborts at the first failure. A pre-flight pass catches
 structural mistakes in the ops file before the server spawns, reporting all
-problems at once.
+problems at once. Every batch ends with a machine-parseable summary line on
+**stdout**:
+
+```
+BATCH_SUMMARY: {"total": 2, "ok": 2, "failed": 0, "failed_ops": [], "failed_tools": []}
+```
+
+On failure it carries the failed step, tool, and halt linkage:
+
+```
+BATCH_SUMMARY: {"total": 2, "ok": 1, "failed": 1, "failed_ops": [1], "failed_tools": ["md_list_sections"], "halt_code": "batch_call_failed", "failure_seq": 668}
+```
+
+The summary is structural only — counts, the failed step index, the failed
+tool name, and the wirelog linkage. It does not extract tool-result
+semantics (uuids etc.); that is the caller's domain. **stderr stays the error
+signal only** — the halt message — so the agent reads the full picture from
+stdout whether the batch succeeded or failed.
 
 **If a call fails.** The wirelog and the args file are your witnesses. Do not
 trust your own recall of what was sent. A failed emission keeps its full

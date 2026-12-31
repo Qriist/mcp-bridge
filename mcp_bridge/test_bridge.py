@@ -1196,5 +1196,78 @@ class TestResultFileOnFailure(unittest.TestCase):
             self.assertNotIn(forbidden, written)
 
 
+# ---------------------------------------------------------------- batch summary
+
+class TestBatchSummary(unittest.TestCase):
+    """Issue #3: one machine-parseable BATCH_SUMMARY line on stdout at the
+    end of every batch, clean or failed. Structural fields only — counts,
+    failed step index, failed tool, halt linkage. No tool-result semantics."""
+
+    def test_clean_summary_shape(self):
+        import io
+        import contextlib
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            bridge._emit_batch_summary(3, [0, 1, 2], None, None)
+        line = buf.getvalue().strip()
+        self.assertTrue(line.startswith("BATCH_SUMMARY: "))
+        import json as _json
+        payload = _json.loads(line[len("BATCH_SUMMARY: "):])
+        self.assertEqual(payload["total"], 3)
+        self.assertEqual(payload["ok"], 3)
+        self.assertEqual(payload["failed"], 0)
+        self.assertEqual(payload["failed_ops"], [])
+        self.assertEqual(payload["failed_tools"], [])
+        # No halt fields on a clean run.
+        self.assertNotIn("halt_code", payload)
+        self.assertNotIn("failure_seq", payload)
+
+    def test_failed_summary_shape(self):
+        import io
+        import contextlib
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            bridge._emit_batch_summary(3, [0], 1, "md_clone",
+                                       halt_code="batch_call_failed",
+                                       failure_seq=47)
+        line = buf.getvalue().strip()
+        import json as _json
+        payload = _json.loads(line[len("BATCH_SUMMARY: "):])
+        self.assertEqual(payload["total"], 3)
+        self.assertEqual(payload["ok"], 1)
+        self.assertEqual(payload["failed"], 1)
+        self.assertEqual(payload["failed_ops"], [1])
+        self.assertEqual(payload["failed_tools"], ["md_clone"])
+        self.assertEqual(payload["halt_code"], "batch_call_failed")
+        self.assertEqual(payload["failure_seq"], 47)
+
+    def test_summary_is_valid_json_after_prefix(self):
+        import io
+        import contextlib
+        import json as _json
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            bridge._emit_batch_summary(2, [0, 1], None, None)
+        line = buf.getvalue().strip()
+        self.assertTrue(line.startswith("BATCH_SUMMARY: "))
+        rest = line[len("BATCH_SUMMARY: "):]
+        _json.loads(rest)  # raises if not valid JSON
+
+    def test_no_uuid_extraction(self):
+        # The summary carries structural fields only. It must not reach into
+        # tool results for uuids or any other tool-specific semantics.
+        import io
+        import contextlib
+        import json as _json
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            bridge._emit_batch_summary(1, [0], None, None)
+        payload = _json.loads(buf.getvalue().strip()[len("BATCH_SUMMARY: "):])
+        allowed = {"total", "ok", "failed", "failed_ops", "failed_tools",
+                   "halt_code", "failure_seq"}
+        self.assertTrue(set(payload.keys()) <= allowed,
+                        f"unexpected keys: {set(payload.keys()) - allowed}")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

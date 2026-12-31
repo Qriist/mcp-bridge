@@ -591,6 +591,34 @@ def cmd_call(client: McpClient, wire: Wirelog, server: str,
                   result_frame=client._last_result_frame)
 
 
+def _emit_batch_summary(total: int, completed_ok: list[int],
+                        failed_step: Optional[int],
+                        failed_tool: Optional[str],
+                        halt_code: Optional[str] = None,
+                        failure_seq: Optional[int] = None) -> None:
+    """Emit the BATCH_SUMMARY line to stdout (issue #3).
+
+    One machine-parseable line at the end of every batch, clean or failed,
+    on STDOUT — the stable channel. stderr stays the error signal only.
+    Structural fields only: counts, the failed step index, the failed tool
+    name, and the halt linkage. No tool-result semantics (no uuid
+    extraction) — that is the caller's domain, and the bridge adds no tool
+    logic.
+    """
+    summary: dict = {
+        "total": total,
+        "ok": len(completed_ok),
+        "failed": 1 if failed_step is not None else 0,
+        "failed_ops": [failed_step] if failed_step is not None else [],
+        "failed_tools": [failed_tool] if failed_tool else [],
+    }
+    if halt_code is not None:
+        summary["halt_code"] = halt_code
+    if failure_seq is not None:
+        summary["failure_seq"] = failure_seq
+    _print_text(f"BATCH_SUMMARY: {json.dumps(summary, ensure_ascii=False)}")
+
+
 def _print_result(tool: str, content: Any,
                   result_file: Optional[str] = None,
                   result_frame: Optional[dict] = None) -> None:
@@ -765,9 +793,18 @@ def cmd_batch(client: McpClient, wire: Wirelog, server: str,
     total = len(ops)
     all_clean = True
     pruned_paths: list[str] = []
+    # Per-step outcome tracking for the BATCH_SUMMARY line (issue #3).
+    # Structural only: step index, tool name, ok/fail. No tool-result
+    # semantics (uuid extraction etc.) — that is the caller's domain.
+    completed_ok: list[int] = []
+    failed_step: Optional[int] = None
+    failed_tool: Optional[str] = None
 
     for i, op in enumerate(ops):
         if not isinstance(op, dict) or "tool" not in op:
+            failed_step, failed_tool = i, None
+            _emit_batch_summary(total, completed_ok, failed_step, failed_tool,
+                                halt_code="batch_malformed_step")
             wire.event("batch_abort", outcome="malformed_step",
                        detail={"step": i, "op": repr(op),
                                "not_run": [j for j in range(i, total)]})
@@ -778,6 +815,9 @@ def cmd_batch(client: McpClient, wire: Wirelog, server: str,
         try:
             check_name(allowlist, tool)
         except GateError as e:
+            failed_step, failed_tool = i, tool
+            _emit_batch_summary(total, completed_ok, failed_step, failed_tool,
+                                halt_code="tool_not_allowed")
             wire.event("batch_abort", outcome="tool_not_allowed", tool=tool,
                        detail={"step": i, "error": str(e),
                                "not_run": [j for j in range(i, total)]})
@@ -794,6 +834,9 @@ def cmd_batch(client: McpClient, wire: Wirelog, server: str,
             args = op["args"]
             args_path = None
         else:
+            failed_step, failed_tool = i, tool
+            _emit_batch_summary(total, completed_ok, failed_step, failed_tool,
+                                halt_code="batch_step_no_args")
             wire.event("batch_abort", outcome="no_args", tool=tool,
                        detail={"step": i,
                                "not_run": [j for j in range(i, total)]})
@@ -808,6 +851,9 @@ def cmd_batch(client: McpClient, wire: Wirelog, server: str,
             # the call never happened. not_run = steps never attempted.
             # validate_arguments already recorded the failure row AND pointed
             # its halt at it; this abort records the batch-level context.
+            failed_step, failed_tool = i, tool
+            _emit_batch_summary(total, completed_ok, failed_step, failed_tool,
+                                halt_code="schema_validation_failed")
             wire.event("batch_abort", outcome="schema_failed", tool=tool,
                        detail={"step": i,
                                "not_run": [j for j in range(i + 1, total)]})
@@ -818,6 +864,10 @@ def cmd_batch(client: McpClient, wire: Wirelog, server: str,
              structured, result_type) = client.call_tool(tool, args)
         except HaltWithFailure as hwf:
             all_clean = False
+            failed_step, failed_tool = i, tool
+            _emit_batch_summary(total, completed_ok, failed_step, failed_tool,
+                                halt_code="batch_call_failed",
+                                failure_seq=hwf.failure_seq)
             wire.event("batch_abort", outcome="call_failed", tool=tool,
                        detail={"step": i, "failure_seq": hwf.failure_seq,
                                "not_run": [j for j in range(i + 1, total)]})
@@ -831,6 +881,10 @@ def cmd_batch(client: McpClient, wire: Wirelog, server: str,
             # the abort detail and the halt message.
             code = (structured.get("code")
                     if isinstance(structured, dict) else None)
+            failed_step, failed_tool = i, tool
+            _emit_batch_summary(total, completed_ok, failed_step, failed_tool,
+                                halt_code="batch_call_failed",
+                                failure_seq=failure_seq)
             wire.event("batch_abort", outcome="call_failed", tool=tool,
                        detail={"step": i, "error": str(content),
                                "structured_code": code,
@@ -852,6 +906,7 @@ def cmd_batch(client: McpClient, wire: Wirelog, server: str,
                  f"{content}",
                  failure_seq=failure_seq)
 
+        completed_ok.append(i)
         wire.event("batch_step_ok", tool=tool, outcome="ok",
                    success=True,
                    detail={"step": i, "total": total})
@@ -874,7 +929,9 @@ def cmd_batch(client: McpClient, wire: Wirelog, server: str,
             if _auto_delete_enabled(auto_delete, tool):
                 prune_args_file(wire, path_str, tool)
 
-    print(f"batch: ok ({total} steps)")
+    # BATCH_SUMMARY (issue #3): one machine-parseable line on stdout, clean
+    # or failed. Replaces the old "batch: ok (N steps)" line.
+    _emit_batch_summary(total, completed_ok, failed_step, failed_tool)
 
 
 def _auto_delete_enabled(auto_delete: dict, tool: str) -> bool:
