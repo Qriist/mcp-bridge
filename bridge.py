@@ -30,7 +30,13 @@ Usage:
   python bridge.py <server> call <tool_name> <args_file.json>
   python bridge.py <server> batch <ops_file.json>
 
-  (optional) --timeout SECONDS   per-call timeout, default 120
+  (optional) --timeout SECONDS      per-call timeout, default 120
+  (optional) --result-file PATH     write each call's result text to PATH as
+                                    UTF-8 — a corruption-free readback path
+                                    for callers whose harness decodes stdout
+                                    with a non-UTF-8 codepage. In batch, each
+                                    step writes to PATH.<step> unless the op
+                                    carries its own "result_file".
 """
 
 from __future__ import annotations
@@ -431,7 +437,8 @@ def cmd_list(client: McpClient, wire: Wirelog, server: str) -> None:
 
 def cmd_call(client: McpClient, wire: Wirelog, server: str,
              allowlist: list[str], registry: SchemaRegistry,
-             auto_delete: dict, tool: str, args_path: str) -> None:
+             auto_delete: dict, tool: str, args_path: str,
+             result_file: Optional[str] = None) -> None:
     # Gate: literal strict ==.
     try:
         check_name(allowlist, tool)
@@ -462,25 +469,63 @@ def cmd_call(client: McpClient, wire: Wirelog, server: str,
         prune_args_file(wire, args_path, tool)
 
     # Surface the tool's output. The wirelog records it; the caller needs
-    # it too — a read operation's result IS the point of the call.
-    _print_result(tool, content)
+    # it too — a read operation's result IS the point of the call. When a
+    # result file was requested, the text is written there too (UTF-8,
+    # corruption-free readback for callers whose harness mangles stdout).
+    _print_result(tool, content, result_file)
 
 
-def _print_result(tool: str, content: Any) -> None:
-    """Print a tool's response content to stdout. Content is a list of
-    {type, text} blocks per the MCP tools/call result shape.
+def _print_result(tool: str, content: Any,
+                  result_file: Optional[str] = None) -> None:
+    """Print a tool's response content to stdout, and optionally write it
+    to a result file. Content is a list of {type, text} blocks per the MCP
+    tools/call result shape.
 
     stdout is forced to UTF-8: the Windows console default (cp1252) would
     mangle non-ASCII server output, and this bridge's job is to show what
     the server actually said. The wirelog is the byte-faithful witness;
     this is the human-facing rendering, and it must not corrupt it.
+
+    `result_file`: when given, the result text is ALSO written to that path
+    as UTF-8. This is the corruption-free readback path for callers whose
+    harness decodes subprocess stdout with a non-UTF-8 codepage (the
+    "arguments travel as files" rule, mirrored for results). The file is
+    written with explicit UTF-8 encoding, so the caller can read it back
+    without trusting the stdout channel.
     """
+    text = _extract_text(content)
+    if result_file is not None:
+        _write_result_file(result_file, text, tool)
+    if text:
+        _print_text(text)
+
+
+def _extract_text(content: Any) -> str:
+    """Pull the text out of a tools/call result content list."""
     if isinstance(content, list):
+        parts = []
         for block in content:
             if isinstance(block, dict) and block.get("type") == "text":
-                _print_text(block.get("text", ""))
-    elif isinstance(content, str):
-        _print_text(content)
+                parts.append(block.get("text", ""))
+        return "\n".join(parts)
+    if isinstance(content, str):
+        return content
+    return ""
+
+
+def _write_result_file(path_str: str, text: str, tool: str) -> None:
+    """Write result text to a file as UTF-8. Failures are anomalies, never
+    fatal: the wirelog already holds the byte-faithful record, so a failed
+    result-file write must not turn a successful call into a failed run."""
+    try:
+        p = Path(path_str)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+    except OSError as e:
+        # Record but do not halt — the call succeeded; only the result-file
+        # write failed. The wirelog is the witness.
+        print(f"mcp-bridge: WARNING — could not write result file "
+              f"{path_str!r}: {e}", file=sys.stderr)
 
 
 def _print_text(text: str) -> None:
@@ -495,7 +540,8 @@ def _print_text(text: str) -> None:
 
 def cmd_batch(client: McpClient, wire: Wirelog, server: str,
               allowlist: list[str], registry: SchemaRegistry,
-              auto_delete: dict, ops_path: str) -> None:
+              auto_delete: dict, ops_path: str,
+              result_file: Optional[str] = None) -> None:
     ops = read_args_file(wire, ops_path, expect="list")
     total = len(ops)
     all_clean = True
@@ -556,7 +602,13 @@ def cmd_batch(client: McpClient, wire: Wirelog, server: str,
 
         wire.event("batch_step_ok", tool=tool, outcome="ok",
                    detail={"step": i, "total": total})
-        _print_result(tool, content)
+        # Per-step result file: an op-level "result_file" wins; otherwise the
+        # batch-level --result-file is used, suffixed with the step index so
+        # steps don't overwrite each other.
+        step_result_file = op.get("result_file")
+        if step_result_file is None and result_file is not None:
+            step_result_file = f"{result_file}.{i}"
+        _print_result(tool, content, step_result_file)
         if args_path is not None:
             pruned_paths.append((tool, args_path))
 
@@ -609,6 +661,7 @@ def main(argv: list[str]) -> None:
 
     server_name = args[0]
     timeout = DEFAULT_TIMEOUT
+    result_file: Optional[str] = None
 
     # --timeout flag (exact string, operational not an argument).
     rest = args[1:]
@@ -619,6 +672,15 @@ def main(argv: list[str]) -> None:
             timeout = float(rest[1])
         except ValueError:
             halt(None, "usage", f"--timeout value is not a number: {rest[1]!r}")
+        rest = rest[2:]
+
+    # --result-file flag (exact string): write each call's result text to a
+    # file as UTF-8, a corruption-free readback path for callers whose
+    # harness decodes stdout with a non-UTF-8 codepage.
+    if rest and rest[0] == "--result-file":
+        if len(rest) < 2:
+            halt(None, "usage", "--result-file requires a value")
+        result_file = rest[1]
         rest = rest[2:]
 
     registry = load_registry(HERE / "servers.json")
@@ -697,13 +759,13 @@ def main(argv: list[str]) -> None:
                 halt(wire, "usage", "call <tool_name> <args_file.json>")
             assert allowlist is not None and schema_registry is not None
             cmd_call(client, wire, server_name, allowlist, schema_registry,
-                     auto_delete, rest[1], rest[2])
+                     auto_delete, rest[1], rest[2], result_file)
         elif verb == "batch":
             if len(rest) < 2:
                 halt(wire, "usage", "batch <ops_file.json>")
             assert allowlist is not None and schema_registry is not None
             cmd_batch(client, wire, server_name, allowlist, schema_registry,
-                      auto_delete, rest[1])
+                      auto_delete, rest[1], result_file)
     finally:
         client.close()
         if schema_registry is not None:
