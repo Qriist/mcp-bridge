@@ -159,6 +159,24 @@ wirelog and the disk are the ground truth. A failed emission keeps its full
 payload in the wirelog and its args file on disk; a healthy emission is
 pin-only (SHA-512) and its args file is pruned.
 
+To diagnose a failure, query the **`forensics_failures`** view — one row per
+failed emission, denormalized so you don't have to join the events table by
+hand:
+
+```sql
+SELECT failure_seq, tool, delivered_payload, halt_code, halt_message
+FROM forensics_failures
+ORDER BY failure_seq DESC;
+```
+
+Each row gives you the addressable failure row (`failure_seq`), the full
+malformed arguments (`delivered_payload`), the validation errors or failure
+reason (`failure_detail`), and the halt that followed (`halt_seq`,
+`halt_code`, `halt_message`). The halt row carries `detail.failure_seq`
+pointing back at the payload row, and the view exposes it as
+`halt_points_at`, so the link is bidirectional. Healthy emissions are
+deliberately absent — they are pin-only, so there is no payload to diagnose.
+
 **Adding a server.** Add an entry to `servers.json`, then:
 
 ```bash
@@ -188,6 +206,10 @@ value and may offer a report-only near-miss hint.
   version, dangling pointer — all halt loudly, naming the exact value.
 - **Evidence-first.** The wirelog (SQLite, SHA-512 hash-chained) opens and
   commits `session_start` before the server is spawned.
+- **Linked failures.** A failed emission writes two rows: the failure row
+  holding the full malformed payload, and the halt row whose `detail.failure_seq`
+  points back at it. The `forensics_failures` view denormalizes the join so one
+  query returns everything needed to diagnose a bad packet.
 - **Arguments as files.** Arguments travel as JSON files on disk, never through
   shell quoting. Results can be read back from a UTF-8 file via `--result-file`.
 
