@@ -168,6 +168,21 @@ CREATE TABLE IF NOT EXISTS servers (
 );
 """
 
+# Shim-emission tracking: the bridge version stamped into the shims generated
+# for a given (alias, server). One `generate` run stamps every shim from it,
+# so the granularity is per-(alias, server), not per-tool. The bridge compares
+# a shim's declared build version against the installed version and rejects
+# mismatches before any other validation.
+_SHIM_EMISSIONS_DDL = """
+CREATE TABLE IF NOT EXISTS shim_emissions (
+    alias      TEXT NOT NULL,
+    server     TEXT NOT NULL,
+    version    TEXT NOT NULL,
+    emitted_at REAL NOT NULL,
+    PRIMARY KEY (alias, server)
+);
+"""
+
 
 # ---------------------------------------------------------------- errors
 
@@ -199,6 +214,7 @@ class CentralDB:
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA busy_timeout=5000")
         self._conn.executescript(_CLIENTS_DDL)
+        self._conn.executescript(_SHIM_EMISSIONS_DDL)
         self._migrate()
         self._conn.commit()
 
@@ -288,6 +304,30 @@ class CentralDB:
             raise ClientNotFoundError(f"alias {alias!r} is not registered")
         self._conn.execute("DELETE FROM clients WHERE alias=?", (alias,))
         self._conn.commit()
+
+    # -- shim emissions -----------------------------------------------------
+
+    def record_shim_emission(self, alias: str, server: str,
+                             version: str) -> None:
+        """Record the bridge version stamped into the shims generated for
+        (alias, server). One `generate` run stamps every shim from it, so
+        this is per-(alias, server), overwriting the previous emission."""
+        self._conn.execute(
+            "INSERT OR REPLACE INTO shim_emissions "
+            "(alias, server, version, emitted_at) VALUES (?,?,?,?)",
+            (alias, server, version, time.time()))
+        self._conn.commit()
+
+    def get_shim_emission(self, alias: str, server: str) -> Optional[dict]:
+        """Return the last shim-emission record for (alias, server), or
+        None if no shims have been generated for it."""
+        row = self._conn.execute(
+            "SELECT alias, server, version, emitted_at FROM shim_emissions "
+            "WHERE alias=? AND server=?", (alias, server)).fetchone()
+        if row is None:
+            return None
+        return {"alias": row[0], "server": row[1], "version": row[2],
+                "emitted_at": row[3]}
 
 
 # ---------------------------------------------------------------- servers DB

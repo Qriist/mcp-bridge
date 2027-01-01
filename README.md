@@ -284,6 +284,21 @@ inputs — the packet IS the whole payload. On success the packet is pruned per
 the normal auto-delete toggle, exactly like any args file. Short content can
 still use the positional inputs.
 
+**Version stamping and skew rejection.** Every generated shim records the
+bridge version it was built against (`SHIM_VERSION` in `bridge_call.py`) and
+passes it to the bridge via `--shim-version` on every invocation. The bridge
+checks this **first**, before alias resolution, server resolution, or any
+other validation — because a version-mismatched shim's behavior is undefined
+(it assumes flag names, output shapes, prune rules, and packet semantics from
+a bridge that may have changed). On any mismatch (shim older OR newer than
+the installed bridge), the bridge halts and instructs the agent to
+**regenerate the shims from scratch**. The emission is recorded in the central
+DB per (alias, server), so it is auditable.
+
+A content packet (`--content-file`) does **not** need to be deleted on a
+version rejection: the packet is caller data, orthogonal to the shim version.
+Regenerate the shims, then reuse the packet.
+
 ## Instructions for an AI assistant
 
 If you are an AI working in a project that uses mcp-bridge, this is your

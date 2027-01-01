@@ -68,6 +68,23 @@ from mcp_bridge.wirelog import Wirelog, sha512_of, canonical_bytes
 
 BRIDGE_VERSION = "0.2.0"
 
+
+def bridge_version() -> str:
+    """The version of the INSTALLED bridge — the ground truth for shim
+    version-skew checks.
+
+    Prefers the package metadata (importlib.metadata), because the check's
+    whole purpose is "does the installed bridge match what the shim was
+    built against," and the package version is what is actually installed.
+    Falls back to the BRIDGE_VERSION constant if metadata is unavailable
+    (e.g. running from a source tree without installation).
+    """
+    try:
+        from importlib.metadata import version as _pkg_version
+        return _pkg_version("mcp-bridge")
+    except Exception:
+        return BRIDGE_VERSION
+
 # State resolution (user ruling 2026-12-31): the bridge is a tool, like git or
 # python. Its state lives in its OWN central domain (~/.mcp-bridge/, or
 # MCP_BRIDGE_HOME), keyed by --alias. There is NO CWD-based workspace and no
@@ -1490,6 +1507,41 @@ def main(argv: list[str]) -> None:
     alias = args[idx + 1]
     # Drop both the flag and its value; keep everything else in order.
     rest_args = args[:idx] + args[idx + 2:]
+
+    # -- Shim version check: FIRST, before anything else. ------------------
+    # A generated shim declares the bridge version it was built with via
+    # --shim-version. If that does not match the installed bridge, the shim's
+    # behavior is UNDEFINED — it assumes flag names, output shapes, prune
+    # rules, and packet semantics from a bridge that may have changed. So the
+    # check runs before alias resolution, server resolution, wirelog open, or
+    # any other validation: a version-mismatched shim is not a valid channel
+    # for anything, and checking through it would be meaningless.
+    #
+    # Strict equality, both directions: a shim built against a NEWER bridge
+    # than the one running is equally invalid.
+    shim_version: Optional[str] = None
+    if "--shim-version" in rest_args:
+        sv_idx = rest_args.index("--shim-version")
+        if sv_idx + 1 >= len(rest_args):
+            halt(None, "usage", "--shim-version requires a value")
+        shim_version = rest_args[sv_idx + 1]
+        # Remove the flag and its value from the argument list.
+        rest_args = rest_args[:sv_idx] + rest_args[sv_idx + 2:]
+
+        current = bridge_version()
+        if shim_version != current:
+            halt(None, "shim_version_mismatch",
+                 f"This shim was built against mcp-bridge {shim_version!r}, "
+                 f"but the installed bridge is {current!r}.\n"
+                 f"\n"
+                 f"  The shim MUST be regenerated from scratch due to the "
+                 f"version upgrade:\n"
+                 f"    mcp-bridge --alias <alias> <server> generate "
+                 f"--out <shim-dir>\n"
+                 f"\n"
+                 f"  Any content packet (--content-file) does NOT need to be "
+                 f"deleted: the packet is caller data, orthogonal to the shim "
+                 f"version. Regenerate the shims, then reuse the packet.")
 
     from mcp_bridge.central_db import (CentralDB, ClientNotFoundError,
                                        ServersDB)

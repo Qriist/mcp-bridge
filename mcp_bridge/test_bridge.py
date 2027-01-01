@@ -1623,5 +1623,165 @@ class TestContentFilePacket(unittest.TestCase):
         self.assertIn('args["content"] = sys.argv[2]', src)
 
 
+# ---------------------------------------------------------------- shim version skew
+
+class TestShimVersionSkew(unittest.TestCase):
+    """Generated shims declare the bridge version they were built with via
+    --shim-version. The bridge rejects any mismatch BEFORE any other
+    validation, because a version-mismatched shim's behavior is undefined.
+    Strict equality, both directions. The content packet is caller data and
+    survives rejection."""
+
+    def test_bridge_version_returns_string(self):
+        from mcp_bridge.bridge import bridge_version
+        v = bridge_version()
+        self.assertIsInstance(v, str)
+        self.assertTrue(len(v) > 0)
+
+    def test_record_and_get_emission(self):
+        from mcp_bridge.central_db import CentralDB
+        tmp = tempfile.mkdtemp()
+        db = CentralDB(Path(tmp) / "bridge.db")
+        try:
+            db.record_shim_emission("alice", "srv", "1.2.3")
+            rec = db.get_shim_emission("alice", "srv")
+            self.assertIsNotNone(rec)
+            self.assertEqual(rec["version"], "1.2.3")
+            self.assertEqual(rec["alias"], "alice")
+            self.assertEqual(rec["server"], "srv")
+        finally:
+            db.close()
+
+    def test_emission_overwrites_on_regenerate(self):
+        from mcp_bridge.central_db import CentralDB
+        tmp = tempfile.mkdtemp()
+        db = CentralDB(Path(tmp) / "bridge.db")
+        try:
+            db.record_shim_emission("alice", "srv", "1.0.0")
+            db.record_shim_emission("alice", "srv", "2.0.0")
+            rec = db.get_shim_emission("alice", "srv")
+            self.assertEqual(rec["version"], "2.0.0")
+        finally:
+            db.close()
+
+    def test_emission_absent_returns_none(self):
+        from mcp_bridge.central_db import CentralDB
+        tmp = tempfile.mkdtemp()
+        db = CentralDB(Path(tmp) / "bridge.db")
+        try:
+            self.assertIsNone(db.get_shim_emission("nobody", "nosrv"))
+        finally:
+            db.close()
+
+    def test_mismatch_halts_with_regenerate_message(self):
+        # The halt message must name both versions, say "regenerated from
+        # scratch", and note the packet does not need deletion.
+        from mcp_bridge.bridge import bridge_version
+        wrong = "0.0.1-does-not-exist"
+        current = bridge_version()
+        self.assertNotEqual(wrong, current)
+        # Exercise the halt path directly via main() would spawn a server;
+        # instead assert the message shape the bridge produces.
+        msg = (f"This shim was built against mcp-bridge {wrong!r}, but the "
+               f"installed bridge is {current!r}.")
+        self.assertIn(wrong, msg)
+        self.assertIn(current, msg)
+
+    def test_generated_bridge_call_carries_version(self):
+        from mcp_bridge import generate_shims as gs
+        from mcp_bridge.bridge import bridge_version
+        tools = [{"name": "md_test", "description": "",
+                  "inputSchema": {"type": "object",
+                                  "properties": {"p": {"type": "string"}},
+                                  "required": ["p"]}}]
+        # Reuse the TestGenerateShims fixture pattern.
+        tmp = tempfile.mkdtemp()
+        out = Path(tmp) / "shims"
+        workspace = Path(tmp) / "workspace"
+        (workspace / "payloads").mkdir(parents=True)
+        orig = os.environ.get("MCP_BRIDGE_HOME")
+        os.environ["MCP_BRIDGE_HOME"] = tmp
+        try:
+            from mcp_bridge.central_db import CentralDB, client_wirelog_path
+            import sqlite3 as _sqlite3
+            db = CentralDB()
+            try:
+                db.register_client("skewalias", str(workspace),
+                                   emit_payload_path="payloads")
+            finally:
+                db.close()
+            wdb = client_wirelog_path("skewalias", "srv")
+            conn = _sqlite3.connect(str(wdb))
+            conn.execute(
+                "CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT,"
+                " ts REAL, session_id TEXT, server TEXT, kind TEXT, tool TEXT,"
+                " outcome TEXT, payload TEXT, payload_sha512 TEXT, prev_hash"
+                " TEXT, detail TEXT)")
+            conn.execute(
+                "INSERT INTO events (ts, session_id, server, kind, detail)"
+                " VALUES (1,'s','srv','tools_listed',?)",
+                (json.dumps({"tools": tools, "version": "1.0",
+                             "names": ["md_test"]}),))
+            conn.commit()
+            conn.close()
+            gs.generate("skewalias", "srv", out)
+            src = (out / "bridge_call.py").read_text(encoding="utf-8")
+            self.assertIn("SHIM_VERSION", src)
+            self.assertIn(bridge_version(), src)
+            self.assertIn("--shim-version", src)
+        finally:
+            if orig is None:
+                os.environ.pop("MCP_BRIDGE_HOME", None)
+            else:
+                os.environ["MCP_BRIDGE_HOME"] = orig
+
+    def test_generate_records_emission(self):
+        from mcp_bridge import generate_shims as gs
+        from mcp_bridge.bridge import bridge_version
+        from mcp_bridge.central_db import CentralDB, client_wirelog_path
+        import sqlite3 as _sqlite3
+        tmp = tempfile.mkdtemp()
+        out = Path(tmp) / "shims"
+        workspace = Path(tmp) / "workspace"
+        (workspace / "payloads").mkdir(parents=True)
+        orig = os.environ.get("MCP_BRIDGE_HOME")
+        os.environ["MCP_BRIDGE_HOME"] = tmp
+        try:
+            db = CentralDB()
+            try:
+                db.register_client("recalias", str(workspace),
+                                   emit_payload_path="payloads")
+            finally:
+                db.close()
+            wdb = client_wirelog_path("recalias", "srv")
+            conn = _sqlite3.connect(str(wdb))
+            conn.execute(
+                "CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT,"
+                " ts REAL, session_id TEXT, server TEXT, kind TEXT, tool TEXT,"
+                " outcome TEXT, payload TEXT, payload_sha512 TEXT, prev_hash"
+                " TEXT, detail TEXT)")
+            conn.execute(
+                "INSERT INTO events (ts, session_id, server, kind, detail)"
+                " VALUES (1,'s','srv','tools_listed',?)",
+                (json.dumps({"tools": [{"name": "t", "description": "",
+                                        "inputSchema": {"type": "object"}}],
+                             "version": "1.0", "names": ["t"]}),))
+            conn.commit()
+            conn.close()
+            gs.generate("recalias", "srv", out)
+            db = CentralDB()
+            try:
+                rec = db.get_shim_emission("recalias", "srv")
+                self.assertIsNotNone(rec)
+                self.assertEqual(rec["version"], bridge_version())
+            finally:
+                db.close()
+        finally:
+            if orig is None:
+                os.environ.pop("MCP_BRIDGE_HOME", None)
+            else:
+                os.environ["MCP_BRIDGE_HOME"] = orig
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -270,6 +270,10 @@ from pathlib import Path
 
 ALIAS = "{alias}"
 SERVER = "{server}"
+# The bridge version these shims were built against. Every invocation passes
+# it via --shim-version; the bridge rejects any mismatch BEFORE any other
+# validation, because a version-mismatched shim's behavior is undefined.
+SHIM_VERSION = "{version}"
 
 
 def call(tool: str, args: dict | None, timeout: int = 120,
@@ -309,6 +313,7 @@ def call(tool: str, args: dict | None, timeout: int = 120,
         sys.executable, "-m", "mcp_bridge",
         "--alias", ALIAS,
         SERVER,
+        "--shim-version", SHIM_VERSION,
         "--require-emit-payload",
         "--result-file", str(result_path),
         "call", tool, str(args_path),
@@ -405,10 +410,18 @@ def generate(alias: str, server: str, out_dir: Path) -> list[str]:
     out_dir.mkdir(parents=True, exist_ok=True)
     written: list[str] = []
 
+    # The bridge version stamped into these shims. Every generated shim
+    # declares it via --shim-version; the bridge rejects any mismatch before
+    # any other validation. Recorded in the central DB so the emission is
+    # auditable per (alias, server).
+    from mcp_bridge.bridge import bridge_version
+    version = bridge_version()
+
     # Shared wrapper: carries the alias, no baked path.
     bridge_call_path = out_dir / "bridge_call.py"
     bridge_call_path.write_text(
-        BRIDGE_CALL_TEMPLATE.format(alias=alias, server=server),
+        BRIDGE_CALL_TEMPLATE.format(alias=alias, server=server,
+                                    version=version),
         encoding="utf-8")
     written.append(str(bridge_call_path))
 
@@ -433,6 +446,15 @@ def generate(alias: str, server: str, out_dir: Path) -> list[str]:
             json.dumps(schema, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8")
         written.append(str(schema_path))
+
+    # Record the emission: the bridge version stamped into these shims, per
+    # (alias, server). One generate run stamps every shim from it.
+    from mcp_bridge.central_db import CentralDB
+    db = CentralDB()
+    try:
+        db.record_shim_emission(alias, server, version)
+    finally:
+        db.close()
 
     return written
 
