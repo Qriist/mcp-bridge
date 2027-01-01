@@ -1783,5 +1783,126 @@ class TestShimVersionSkew(unittest.TestCase):
                 os.environ["MCP_BRIDGE_HOME"] = orig
 
 
+# ---------------------------------------------------------------- threading
+
+class TestWirelogThreading(unittest.TestCase):
+    """Issue #14: the bridge's stderr-drain daemon thread calls event() from
+    a non-main thread. The wirelog connection must permit cross-thread use
+    (check_same_thread=False) AND serialize the read-then-insert with a lock,
+    because the SHA-512 hash chain requires strictly ordered inserts."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.db = Path(self.tmp) / "w.db"
+
+    def test_cross_thread_event_does_not_crash(self):
+        # The original bug: event() from a non-main thread raised
+        # ProgrammingError because the connection was created in the main
+        # thread with check_same_thread=True.
+        import threading
+        w = Wirelog(self.db, "srv", "sess-1")
+        errors = []
+
+        def worker():
+            try:
+                w.event("server_stderr", detail={"line": "from thread"})
+            except Exception as e:
+                errors.append(e)
+
+        t = threading.Thread(target=worker)
+        t.start()
+        t.join(timeout=5)
+        try:
+            self.assertEqual(errors, [], f"cross-thread event raised: {errors}")
+            row = w._conn.execute(
+                "SELECT detail FROM events WHERE kind='server_stderr'"
+            ).fetchone()
+            self.assertIsNotNone(row)
+        finally:
+            w.close()
+
+    def test_concurrent_events_keep_chain_intact(self):
+        # Without the lock, concurrent read-then-insert could fork the chain
+        # (two threads reading the same head, computing the same prev_hash).
+        import threading
+        w = Wirelog(self.db, "srv", "sess-1")
+        n_threads, n_each = 6, 15
+        errors = []
+        barrier = threading.Barrier(n_threads)
+
+        def writer(n):
+            try:
+                barrier.wait()
+                for i in range(n_each):
+                    w.event("concurrent", detail={"thread": n, "i": i})
+            except Exception as e:
+                errors.append((n, e))
+
+        threads = [threading.Thread(target=writer, args=(n,))
+                   for n in range(n_threads)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        try:
+            self.assertEqual(errors, [], f"concurrent errors: {errors[:3]}")
+            count = w._conn.execute(
+                "SELECT COUNT(*) FROM events WHERE kind='concurrent'"
+            ).fetchone()[0]
+            self.assertEqual(count, n_threads * n_each)
+            ok, bad = w.verify_chain()
+            self.assertTrue(ok, f"chain broken at seq {bad}")
+        finally:
+            w.close()
+
+    def test_no_chain_fork_under_concurrency(self):
+        # A fork shows as two rows sharing the same prev_hash.
+        import threading
+        w = Wirelog(self.db, "srv", "sess-1")
+        barrier = threading.Barrier(4)
+
+        def writer():
+            barrier.wait()
+            for _ in range(10):
+                w.event("x")
+
+        threads = [threading.Thread(target=writer) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        try:
+            dupes = w._conn.execute(
+                "SELECT prev_hash, COUNT(*) c FROM events "
+                "WHERE prev_hash IS NOT NULL GROUP BY prev_hash HAVING c > 1"
+            ).fetchall()
+            self.assertEqual(dupes, [], f"chain forked: {dupes}")
+        finally:
+            w.close()
+
+    def test_connection_allows_cross_thread(self):
+        # check_same_thread=False is set; verify by using the connection
+        # from another thread without error.
+        import threading
+        w = Wirelog(self.db, "srv", "sess-1")
+        result = []
+
+        def probe():
+            try:
+                w._conn.execute("SELECT 1").fetchone()
+                result.append("ok")
+            except Exception as e:
+                result.append(f"error: {e}")
+
+        t = threading.Thread(target=probe)
+        t.start()
+        t.join(timeout=5)
+        try:
+            self.assertEqual(result, ["ok"])
+        finally:
+            w.close()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

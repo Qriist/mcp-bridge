@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -130,13 +131,32 @@ class Wirelog:
         self.session_id = session_id
         self.verbose = verbose
         self._conn: Optional[sqlite3.Connection] = None
+        # Serializes event()'s read-then-insert critical section. The SHA-512
+        # hash chain requires strictly ordered inserts; without this lock, two
+        # threads (e.g. the main thread and the stderr-drain daemon) could
+        # both read the same chain head and fork it. See issue #14.
+        self._lock = threading.Lock()
         self._open()
 
     # -- lifecycle ---------------------------------------------------------
 
     def _open(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(self.path), timeout=5.0)
+        # check_same_thread=False: the bridge's stderr-drain daemon thread
+        # calls event() from a non-main thread (issue #14). SQLite's default
+        # True rejects that cross-thread use with a ProgrammingError, killing
+        # the drain thread and silently losing all subsequent stderr.
+        #
+        # Cross-thread use is safe HERE because event() holds self._lock
+        # across its entire read-then-insert: the SHA-512 hash chain requires
+        # strictly ordered inserts, and without the lock two threads could
+        # both read the same chain head, compute the same prev_hash, and fork
+        # the chain (demonstrated in scratch/_repro_race.py). The lock makes
+        # the critical section atomic. WAL mode still permits concurrent
+        # reads; the lock only serializes writes, which is what the chain
+        # demands anyway.
+        conn = sqlite3.connect(str(self.path), timeout=5.0,
+                               check_same_thread=False)
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA busy_timeout=5000")
         conn.executescript(_EVENTS_DDL)
@@ -189,36 +209,46 @@ class Wirelog:
         if conn is None:
             raise RuntimeError("wirelog is closed")
 
-        # Chain: prev_hash is the SHA-512 over the canonical bytes of the
-        # previous row's STORED fields (ts included). Derived from stored
-        # state on every insert, so it always matches what verify_chain()
-        # recomputes — no in-memory cache to drift.
-        row = conn.execute(
-            "SELECT seq, ts, kind, detail FROM events "
-            "ORDER BY seq DESC LIMIT 1").fetchone()
-        if row:
-            prev = sha512_of({
-                "seq": row[0], "ts": row[1], "kind": row[2],
-                "detail": json.loads(row[3]) if row[3] else None,
-            })
-        else:
-            prev = sha512_hex(b"")
+        # The lock serializes the read-then-insert below. The SHA-512 hash
+        # chain requires strictly ordered inserts: prev_hash is derived from
+        # the latest committed row, so two threads inserting concurrently
+        # without the lock could both read the same head and fork the chain
+        # (issue #14, demonstrated in scratch/_repro_race.py). The lock makes
+        # the critical section atomic. It is held only for the insert, not
+        # for any external work, so contention is minimal.
+        with self._lock:
+            # Chain: prev_hash is the SHA-512 over the canonical bytes of the
+            # previous row's STORED fields (ts included). Derived from stored
+            # state on every insert, so it always matches what verify_chain()
+            # recomputes — no in-memory cache to drift.
+            row = conn.execute(
+                "SELECT seq, ts, kind, detail FROM events "
+                "ORDER BY seq DESC LIMIT 1").fetchone()
+            if row:
+                prev = sha512_of({
+                    "seq": row[0], "ts": row[1], "kind": row[2],
+                    "detail": json.loads(row[3]) if row[3] else None,
+                })
+            else:
+                prev = sha512_hex(b"")
 
-        merged = dict(detail) if detail else {}
-        merged.update(extra)
-        detail_json = json.dumps(merged, sort_keys=True, separators=(",", ":"),
-                                 ensure_ascii=False) if merged else None
-        payload_json = canonical_bytes(payload).decode("utf-8") if payload is not None else None
+            merged = dict(detail) if detail else {}
+            merged.update(extra)
+            detail_json = json.dumps(
+                merged, sort_keys=True, separators=(",", ":"),
+                ensure_ascii=False) if merged else None
+            payload_json = (canonical_bytes(payload).decode("utf-8")
+                            if payload is not None else None)
 
-        cur = conn.execute(
-            "INSERT INTO events (ts, session_id, server, kind, tool, outcome,"
-            " payload, payload_sha512, prev_hash, detail)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?)",
-            (_now(), self.session_id, self.server, kind, tool, outcome,
-             payload_json, payload_sha512, prev, detail_json))
-        conn.commit()
-        seq = cur.lastrowid
-        return seq
+            cur = conn.execute(
+                "INSERT INTO events (ts, session_id, server, kind, tool,"
+                " outcome, payload, payload_sha512, prev_hash, detail)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (_now(), self.session_id, self.server, kind, tool, outcome,
+                 payload_json, payload_sha512, prev, detail_json))
+            conn.commit()
+            seq = cur.lastrowid
+            return seq
 
     # -- verification ------------------------------------------------------
 
