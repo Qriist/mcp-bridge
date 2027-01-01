@@ -1505,5 +1505,123 @@ class TestLogVerb(unittest.TestCase):
         self.assertEqual(before, after)
 
 
+# ---------------------------------------------------------------- content-file packet
+
+class TestContentFilePacket(unittest.TestCase):
+    """Issue #13: generated shims accept --content-file <path>, a PACKET
+    input. The named file IS the complete args payload (JSON); the shim
+    reads it verbatim and passes its path to the bridge, so long content
+    never rides the shell command line. Mutually exclusive with the
+    positional/flag inputs."""
+
+    ALIAS = "packetalias"
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.out = Path(self.tmp) / "shims"
+        self.workspace = Path(self.tmp) / "workspace"
+        (self.workspace / "payloads").mkdir(parents=True)
+        self._orig_home = os.environ.get("MCP_BRIDGE_HOME")
+        os.environ["MCP_BRIDGE_HOME"] = self.tmp
+        from mcp_bridge.central_db import CentralDB
+        db = CentralDB()
+        try:
+            db.register_client(self.ALIAS, str(self.workspace),
+                               emit_payload_path="payloads")
+        finally:
+            db.close()
+
+    def tearDown(self):
+        if self._orig_home is None:
+            os.environ.pop("MCP_BRIDGE_HOME", None)
+        else:
+            os.environ["MCP_BRIDGE_HOME"] = self._orig_home
+
+    def _write_evidence(self, tools: list, version: str = "1.0") -> None:
+        from mcp_bridge.central_db import client_wirelog_path
+        import sqlite3 as _sqlite3
+        db = client_wirelog_path(self.ALIAS, "srv")
+        conn = _sqlite3.connect(str(db))
+        conn.execute(
+            "CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT,"
+            " ts REAL, session_id TEXT, server TEXT, kind TEXT, tool TEXT,"
+            " outcome TEXT, payload TEXT, payload_sha512 TEXT, prev_hash TEXT,"
+            " detail TEXT)")
+        conn.execute(
+            "INSERT INTO events (ts, session_id, server, kind, detail)"
+            " VALUES (1, 's', 'srv', 'tools_listed', ?)",
+            (json.dumps({"tools": tools, "version": version,
+                         "names": [t["name"] for t in tools]}),))
+        conn.commit()
+        conn.close()
+
+    def test_template_has_content_file_mode(self):
+        from mcp_bridge import generate_shims as gs
+        tools = [{"name": "md_append", "description": "Append.",
+                  "inputSchema": {"type": "object",
+                                  "properties": {"path": {"type": "string"},
+                                                 "content": {"type": "string"}},
+                                  "required": ["path", "content"]}}]
+        self._write_evidence(tools)
+        gs.generate(self.ALIAS, "srv", self.out)
+        src = (self.out / "md_append.py").read_text(encoding="utf-8")
+        self.assertIn("--content-file", src)
+        self.assertIn("packet_path", src)
+        self.assertIn("mutually exclusive", src)
+
+    def test_template_docstring_states_the_limitation(self):
+        from mcp_bridge import generate_shims as gs
+        tools = [{"name": "md_append", "description": "Append.",
+                  "inputSchema": {"type": "object",
+                                  "properties": {"content": {"type": "string"}},
+                                  "required": ["content"]}}]
+        self._write_evidence(tools)
+        gs.generate(self.ALIAS, "srv", self.out)
+        src = (self.out / "md_append.py").read_text(encoding="utf-8")
+        # The docstring must state WHY: long content must not ride the shell.
+        self.assertIn("never pass long text through the command line", src)
+        self.assertIn("shell mangles", src)
+
+    def test_generated_shim_is_valid_python(self):
+        import ast
+        from mcp_bridge import generate_shims as gs
+        tools = [{"name": "md_append", "description": "Doc.",
+                  "inputSchema": {"type": "object",
+                                  "properties": {"path": {"type": "string"},
+                                                 "content": {"type": "string"}},
+                                  "required": ["path", "content"]}}]
+        self._write_evidence(tools)
+        gs.generate(self.ALIAS, "srv", self.out)
+        src = (self.out / "md_append.py").read_text(encoding="utf-8")
+        ast.parse(src)  # raises if invalid
+
+    def test_bridge_call_supports_packet_path(self):
+        from mcp_bridge import generate_shims as gs
+        tools = [{"name": "md_append", "description": "",
+                  "inputSchema": {"type": "object",
+                                  "properties": {"content": {"type": "string"}},
+                                  "required": ["content"]}}]
+        self._write_evidence(tools)
+        gs.generate(self.ALIAS, "srv", self.out)
+        src = (self.out / "bridge_call.py").read_text(encoding="utf-8")
+        # call() must accept packet_path and pass it through verbatim.
+        self.assertIn("packet_path", src)
+        self.assertIn("def call(tool: str, args: dict | None", src)
+
+    def test_adhoc_mode_still_works(self):
+        # Without --content-file, the positional/flag path is unchanged.
+        from mcp_bridge import generate_shims as gs
+        tools = [{"name": "md_append", "description": "",
+                  "inputSchema": {"type": "object",
+                                  "properties": {"path": {"type": "string"},
+                                                 "content": {"type": "string"}},
+                                  "required": ["path", "content"]}}]
+        self._write_evidence(tools)
+        gs.generate(self.ALIAS, "srv", self.out)
+        src = (self.out / "md_append.py").read_text(encoding="utf-8")
+        self.assertIn('args["path"] = sys.argv[1]', src)
+        self.assertIn('args["content"] = sys.argv[2]', src)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -262,10 +262,27 @@ the bridge resolves its own state from the central registry. Generating shims
 in one project and consuming them from another works correctly — the alias,
 not a baked path, determines which client's state is used.
 
-**They are templates, not finished tools.** They deliberately omit batching
-and content-file ergonomics, which are convenience decisions the schema does
-not state. Adapt them as needed. The `.schema.json` beside each shim is the
-authoritative contract — the durable reference that outlives the bridge.
+**They are templates, not finished tools.** They deliberately omit batching,
+which is a convenience decision the schema does not state. Adapt them as
+needed. The `.schema.json` beside each shim is the authoritative contract —
+the durable reference that outlives the bridge.
+
+**Long content: use `--content-file`.** Never pass long text through the
+command line — the shell mangles em-dashes, quotes, and non-ASCII, and
+dropped fragments are a known failure class. Every generated shim accepts
+`--content-file <path>`, where the named file IS the complete args payload
+(JSON):
+
+```bash
+python shims/md_append.py --content-file packet.json
+```
+
+The shim reads the packet verbatim and passes its path to the bridge, so the
+shell carries only the (short, ASCII) path and the content never touches the
+command line. `--content-file` is mutually exclusive with the positional/flag
+inputs — the packet IS the whole payload. On success the packet is pruned per
+the normal auto-delete toggle, exactly like any args file. Short content can
+still use the positional inputs.
 
 ## Instructions for an AI assistant
 
