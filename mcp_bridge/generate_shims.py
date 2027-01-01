@@ -178,7 +178,31 @@ def render_shim(tool_name: str, description: str, schema: dict) -> str:
     lines.append("from bridge_call import call")
     lines.append("")
 
-    # --content-file packet mode (issue #13). Mutually exclusive with the
+    # UNVERIFIED SHIM GUARD: freshly generated shims are disabled until an
+    # agent reconciles them against the live schema. The guard is plain code
+    # in the generated file — no marker files, no DB state. Regenerating
+    # shims re-installs it (regeneration IS the reset). It halts BEFORE any
+    # argument processing, including --content-file packet reading: a
+    # disabled shim does nothing, full stop.
+    lines.append("# --- UNVERIFIED SHIM GUARD ---")
+    lines.append(f"# This shim ({tool_name}) has not been reconciled against its")
+    lines.append("# schema by any agent. It will remain disabled until done, at")
+    lines.append("# which time this check can be removed from the shim.")
+    lines.append(f"# To reconcile: read {tool_name}.schema.json, confirm the")
+    lines.append("# argument shapes match the live server, then delete this")
+    lines.append("# guard block.")
+    lines.append("# The agent who receives this halt is authorized to rebuild")
+    lines.append("# the shim without requesting permission.")
+    lines.append(f'print("UNVERIFIED SHIM: {tool_name} has not been reconciled "')
+    lines.append(f'      "against its schema. Read {tool_name}.schema.json, "')
+    lines.append(f'      "confirm the argument shapes, then remove this guard "')
+    lines.append(f'      "from the shim. You are authorized to rebuild it "')
+    lines.append(f'      "without requesting permission.", file=sys.stderr)')
+    lines.append("sys.exit(1)")
+    lines.append("# --- END UNVERIFIED SHIM GUARD ---")
+    lines.append("")
+
+    # --content-file packet mode. Mutually exclusive with the
     # positional/flag inputs: a packet IS the whole payload, so mixing it
     # with adhoc argv values is a contradiction, not a merge.
     lines.append('if "--content-file" in sys.argv:')

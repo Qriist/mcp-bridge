@@ -1904,5 +1904,133 @@ class TestWirelogThreading(unittest.TestCase):
             w.close()
 
 
+# ---------------------------------------------------------------- unverified shim guard
+
+class TestUnverifiedShimGuard(unittest.TestCase):
+    """Freshly generated shims are DISABLED until an agent reconciles them
+    against the live schema. The guard is plain code in the generated file
+    (no marker files, no DB state); it halts before any argument processing.
+    Regeneration re-installs it — regeneration IS the reset."""
+
+    ALIAS = "guardalias"
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.out = Path(self.tmp) / "shims"
+        self.workspace = Path(self.tmp) / "workspace"
+        (self.workspace / "payloads").mkdir(parents=True)
+        self._orig_home = os.environ.get("MCP_BRIDGE_HOME")
+        os.environ["MCP_BRIDGE_HOME"] = self.tmp
+        from mcp_bridge.central_db import CentralDB
+        db = CentralDB()
+        try:
+            db.register_client(self.ALIAS, str(self.workspace),
+                               emit_payload_path="payloads")
+        finally:
+            db.close()
+
+    def tearDown(self):
+        if self._orig_home is None:
+            os.environ.pop("MCP_BRIDGE_HOME", None)
+        else:
+            os.environ["MCP_BRIDGE_HOME"] = self._orig_home
+
+    def _write_evidence(self, tools: list, version: str = "1.0") -> None:
+        from mcp_bridge.central_db import client_wirelog_path
+        import sqlite3 as _sqlite3
+        db = client_wirelog_path(self.ALIAS, "srv")
+        conn = _sqlite3.connect(str(db))
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS events "
+            "(seq INTEGER PRIMARY KEY AUTOINCREMENT,"
+            " ts REAL, session_id TEXT, server TEXT, kind TEXT, tool TEXT,"
+            " outcome TEXT, payload TEXT, payload_sha512 TEXT, prev_hash TEXT,"
+            " detail TEXT)")
+        conn.execute(
+            "INSERT INTO events (ts, session_id, server, kind, detail)"
+            " VALUES (1, 's', 'srv', 'tools_listed', ?)",
+            (json.dumps({"tools": tools, "version": version,
+                         "names": [t["name"] for t in tools]}),))
+        conn.commit()
+        conn.close()
+
+    def _generate(self):
+        from mcp_bridge import generate_shims as gs
+        tools = [{"name": "md_test", "description": "A test tool.",
+                  "inputSchema": {"type": "object",
+                                  "properties": {"path": {"type": "string"}},
+                                  "required": ["path"]}}]
+        self._write_evidence(tools)
+        gs.generate(self.ALIAS, "srv", self.out)
+
+    def test_guard_present_in_generated_shim(self):
+        self._generate()
+        src = (self.out / "md_test.py").read_text(encoding="utf-8")
+        self.assertIn("UNVERIFIED SHIM GUARD", src)
+        self.assertIn("END UNVERIFIED SHIM GUARD", src)
+
+    def test_guard_names_the_tool_and_schema(self):
+        self._generate()
+        src = (self.out / "md_test.py").read_text(encoding="utf-8")
+        # The message must name the tool and point at its schema file.
+        self.assertIn("md_test", src)
+        self.assertIn("md_test.schema.json", src)
+
+    def test_guard_includes_authorization(self):
+        self._generate()
+        src = (self.out / "md_test.py").read_text(encoding="utf-8")
+        # The receiving agent is authorized to rebuild without permission.
+        self.assertIn("authorized to rebuild", src)
+        self.assertIn("without requesting permission", src)
+
+    def test_guard_halts_before_argument_processing(self):
+        # Running a guarded shim must exit non-zero WITHOUT processing args.
+        import subprocess
+        self._generate()
+        proc = subprocess.run(
+            [sys.executable, str(self.out / "md_test.py"), "anything"],
+            capture_output=True, text=True)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("UNVERIFIED SHIM", proc.stderr)
+
+    def test_removing_guard_makes_shim_operational(self):
+        # The reconciliation act: delete the guard block, the shim runs.
+        import ast
+        self._generate()
+        shim = self.out / "md_test.py"
+        src = shim.read_text(encoding="utf-8")
+        start = src.index("# --- UNVERIFIED SHIM GUARD ---")
+        end = src.index("# --- END UNVERIFIED SHIM GUARD ---") + len(
+            "# --- END UNVERIFIED SHIM GUARD ---")
+        reconciled = src[:start] + src[end:]
+        ast.parse(reconciled)  # still valid Python
+        shim.write_text(reconciled, encoding="utf-8")
+        self.assertNotIn("UNVERIFIED SHIM GUARD",
+                         shim.read_text(encoding="utf-8"))
+
+    def test_regeneration_reinstalls_guard(self):
+        # Regeneration IS the reset: a new generate puts the guard back.
+        self._generate()
+        shim = self.out / "md_test.py"
+        src = shim.read_text(encoding="utf-8")
+        start = src.index("# --- UNVERIFIED SHIM GUARD ---")
+        end = src.index("# --- END UNVERIFIED SHIM GUARD ---") + len(
+            "# --- END UNVERIFIED SHIM GUARD ---")
+        shim.write_text(src[:start] + src[end:], encoding="utf-8")
+        # Regenerate.
+        self._generate()
+        src2 = shim.read_text(encoding="utf-8")
+        self.assertIn("UNVERIFIED SHIM GUARD", src2)
+
+    def test_guard_is_plain_code_not_external_state(self):
+        # No marker files, no DB flags — the guard is code in the file.
+        self._generate()
+        files = sorted(p.name for p in self.out.iterdir())
+        marker_files = [f for f in files if "unverified" in f.lower()
+                        or f.endswith(".verified") or f.endswith(".disabled")]
+        self.assertEqual(marker_files, [],
+                         f"unexpected marker files: {marker_files}")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

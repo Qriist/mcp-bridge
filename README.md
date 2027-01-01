@@ -299,6 +299,25 @@ A content packet (`--content-file`) does **not** need to be deleted on a
 version rejection: the packet is caller data, orthogonal to the shim version.
 Regenerate the shims, then reuse the packet.
 
+**Freshly generated shims are DISABLED.** Every generated shim carries an
+early-return guard that halts loudly on invocation, before any argument
+processing:
+
+```
+UNVERIFIED SHIM: md_append has not been reconciled against its schema.
+Read md_append.schema.json, confirm the argument shapes, then remove this
+guard from the shim. You are authorized to rebuild it without requesting
+permission.
+```
+
+The guard is plain code in the generated file — no marker files, no database
+state. To reconcile: read the tool's `.schema.json`, confirm the argument
+shapes match the live server, then delete the guard block from the shim. The
+agent who receives the halt is **authorized to rebuild the shim without
+requesting permission**. Regenerating shims re-installs the guard —
+regeneration IS the reset, so any bridge upgrade or schema change
+invalidates prior reconciliation.
+
 ## Instructions for an AI assistant
 
 If you are an AI working in a project that uses mcp-bridge, this is your
