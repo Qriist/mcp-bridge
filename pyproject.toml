@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mcp-bridge"
-version = "0.1.0"
+version = "0.3.0"
 description = "Generic stdio MCP client: one harness-side tool to drive any stdio MCP server over newline-delimited JSON-RPC 2.0."
 readme = "README.md"
 requires-python = ">=3.10"
