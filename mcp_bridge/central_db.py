@@ -160,13 +160,21 @@ _MIGRATIONS = (
 
 _SERVERS_DDL = """
 CREATE TABLE IF NOT EXISTS servers (
-    name             TEXT PRIMARY KEY,
-    command          TEXT NOT NULL,
-    expected_version TEXT,
-    auto_delete      TEXT,
-    success_logging  INTEGER NOT NULL DEFAULT 0
+    name               TEXT PRIMARY KEY,
+    command            TEXT NOT NULL,
+    expected_version   TEXT,
+    auto_delete        TEXT,
+    success_logging    INTEGER NOT NULL DEFAULT 0,
+    schema_fingerprint TEXT
 );
 """
+
+# Migration: add schema_fingerprint to servers created before this column
+# existed. SQLite supports ADD COLUMN; existing rows get NULL.
+_SERVER_MIGRATIONS = (
+    ("schema_fingerprint",
+     "ALTER TABLE servers ADD COLUMN schema_fingerprint TEXT"),
+)
 
 # Shim-emission tracking: the bridge version stamped into the shims generated
 # for a given (alias, server). One `generate` run stamps every shim from it,
@@ -345,7 +353,16 @@ class ServersDB:
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA busy_timeout=5000")
         self._conn.executescript(_SERVERS_DDL)
+        self._migrate_servers()
         self._conn.commit()
+
+    def _migrate_servers(self) -> None:
+        """Add columns introduced after a database was first created."""
+        cols = {row[1] for row in
+                self._conn.execute("PRAGMA table_info(servers)")}
+        for col, ddl in _SERVER_MIGRATIONS:
+            if col not in cols:
+                self._conn.execute(ddl)
 
     def close(self) -> None:
         if self._conn is not None:
@@ -385,7 +402,8 @@ class ServersDB:
     def get_server(self, name: str) -> Optional[dict]:
         row = self._conn.execute(
             "SELECT name, command, expected_version, auto_delete, "
-            "success_logging FROM servers WHERE name=?", (name,)).fetchone()
+            "success_logging, schema_fingerprint FROM servers WHERE name=?",
+            (name,)).fetchone()
         if row is None:
             return None
         return self._row_to_dict(row)
@@ -407,7 +425,8 @@ class ServersDB:
     def list_servers(self) -> list[dict]:
         rows = self._conn.execute(
             "SELECT name, command, expected_version, auto_delete, "
-            "success_logging FROM servers ORDER BY name").fetchall()
+            "success_logging, schema_fingerprint FROM servers "
+            "ORDER BY name").fetchall()
         return [self._row_to_dict(r) for r in rows]
 
     def remove_server(self, name: str) -> None:
@@ -426,4 +445,37 @@ class ServersDB:
             "expected_version": row[2],
             "auto_delete": json.loads(row[3]) if row[3] else None,
             "success_logging": bool(row[4]),
+            "schema_fingerprint": row[5],
         }
+
+    # -- schema fingerprint --------------------------------------------------
+
+    def set_schema_fingerprint(self, name: str, fingerprint: str) -> None:
+        """Store the content fingerprint of this server's schema contract.
+
+        Computed at import time from the full tool set (all tools' schemas,
+        canonicalized, hashed together in deterministic order). Shims pass
+        this fingerprint exclusively; the bridge checks it before schema
+        validation. Fingerprint takes priority over version in all lookup
+        paths.
+        """
+        if self.get_server(name) is None:
+            raise ServerNotFoundError(
+                f"server {name!r} is not registered for alias "
+                f"{self.alias!r}")
+        self._conn.execute(
+            "UPDATE servers SET schema_fingerprint=? WHERE name=?",
+            (fingerprint, name))
+        self._conn.commit()
+
+    def get_schema_fingerprint(self, name: str) -> Optional[str]:
+        """Return the stored schema fingerprint for this server, or None if
+        not yet imported (no fingerprint computed)."""
+        row = self._conn.execute(
+            "SELECT schema_fingerprint FROM servers WHERE name=?",
+            (name,)).fetchone()
+        if row is None:
+            raise ServerNotFoundError(
+                f"server {name!r} is not registered for alias "
+                f"{self.alias!r}")
+        return row[0]

@@ -122,8 +122,19 @@ def main(argv: list[str]) -> None:
 
     version = evidence.get("version") or "unknown"
 
+    # Compute the schema fingerprint FIRST: SHA-512 over the entire tool
+    # set's canonicalized schemas, deterministic order. This is the
+    # content-addressed identity shims pass exclusively, and it is the
+    # REGISTRY KEY (the fingerprint takes priority over version in all
+    # lookup paths). The server-reported version is kept for human
+    # legibility and the mismatch warning, but the registry rows are keyed
+    # by fingerprint.
+    from mcp_bridge.schema_registry import compute_schema_fingerprint
+    fingerprint = compute_schema_fingerprint(tools)
+
     print(f"import_allowlist: {len(tools)} tool(s) from evidence for "
           f"alias {alias!r} / server {server!r} @ {version}")
+    print(f"  schema fingerprint: {fingerprint[:32]}...")
 
     # Write the allowlist: exact names, verbatim, as a JSON array.
     allowlist_file.parent.mkdir(parents=True, exist_ok=True)
@@ -132,7 +143,8 @@ def main(argv: list[str]) -> None:
         encoding="utf-8")
     print(f"  wrote {allowlist_file} ({len(names)} names)")
 
-    # Write the SHARED schema registry: versioned, content-deduplicated.
+    # Write the SHARED schema registry: keyed by FINGERPRINT (the
+    # content-addressed identity), content-deduplicated shapes.
     reg = SchemaRegistry(registry_file, server)
     try:
         for t in tools:
@@ -144,12 +156,22 @@ def main(argv: list[str]) -> None:
             if schema is None:
                 raise SystemExit(
                     f"import_allowlist: HALT — tool {name!r} has no inputSchema")
-            shape_sha = reg.import_tool(name, version, schema)
-            print(f"  registered {name!r} @ {version} -> {shape_sha[:16]}...")
+            shape_sha = reg.import_tool(name, fingerprint, schema)
+            print(f"  registered {name!r} @ {fingerprint[:16]}... "
+                  f"-> {shape_sha[:16]}...")
     finally:
         reg.close()
 
     print(f"  wrote {registry_file} (shared)")
+
+    # Store the fingerprint in the server registration for the mismatch
+    # check and for shims to bake in.
+    srv_db = ServersDB(alias)
+    try:
+        srv_db.set_schema_fingerprint(server, fingerprint)
+    finally:
+        srv_db.close()
+
     print("import_allowlist: done")
 
 

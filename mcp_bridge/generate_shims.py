@@ -298,6 +298,12 @@ SERVER = "{server}"
 # it via --shim-version; the bridge rejects any mismatch BEFORE any other
 # validation, because a version-mismatched shim's behavior is undefined.
 SHIM_VERSION = "{version}"
+# The schema fingerprint (SHA-512 over the server's entire schema set) these
+# shims were generated against. Every invocation passes it via
+# --schema-fingerprint; the bridge rejects any mismatch, because the schema
+# contract has changed and the shim's argument shapes are no longer verified.
+# Fingerprint takes priority over version in all lookup paths.
+SCHEMA_FINGERPRINT = "{fingerprint}"
 
 
 def call(tool: str, args: dict | None, timeout: int = 120,
@@ -338,6 +344,7 @@ def call(tool: str, args: dict | None, timeout: int = 120,
         "--alias", ALIAS,
         SERVER,
         "--shim-version", SHIM_VERSION,
+        "--schema-fingerprint", SCHEMA_FINGERPRINT,
         "--require-emit-payload",
         "--result-file", str(result_path),
         "call", tool, str(args_path),
@@ -441,11 +448,30 @@ def generate(alias: str, server: str, out_dir: Path) -> list[str]:
     from mcp_bridge.bridge import bridge_version
     version = bridge_version()
 
+    # The schema fingerprint these shims are generated against. Read from
+    # the central DB (computed at import time). Every generated shim passes
+    # it via --schema-fingerprint; the bridge rejects any mismatch because
+    # the schema contract has changed. Fingerprint takes priority over
+    # version in all lookup paths.
+    from mcp_bridge.central_db import ServersDB
+    _srv_db = ServersDB(alias)
+    try:
+        fingerprint = _srv_db.get_schema_fingerprint(server)
+    finally:
+        _srv_db.close()
+    if fingerprint is None:
+        raise SystemExit(
+            f"generate_shims: HALT — server {server!r} has no stored schema"
+            f" fingerprint for alias {alias!r}."
+            f"\n  Run `mcp-bridge-import --alias {alias} {server}` first:"
+            f" the fingerprint is computed at import time.")
+
     # Shared wrapper: carries the alias, no baked path.
     bridge_call_path = out_dir / "bridge_call.py"
     bridge_call_path.write_text(
         BRIDGE_CALL_TEMPLATE.format(alias=alias, server=server,
-                                    version=version),
+                                    version=version,
+                                    fingerprint=fingerprint),
         encoding="utf-8")
     written.append(str(bridge_call_path))
 

@@ -21,6 +21,27 @@ from mcp_bridge.wirelog import Wirelog, sha512_of, canonical_bytes
 from mcp_bridge.schema_registry import SchemaRegistry, SchemaRegistryError
 
 
+def _register_server_with_fingerprint(alias: str, server: str,
+                                      tools: list, version: str = "1.0"):
+    """Test helper: register a server and set its schema fingerprint.
+
+    `generate()` now requires a stored fingerprint (the shim bakes it in),
+    so every test fixture that calls generate() must register the server
+    and set a fingerprint first. This helper does both in one call.
+    """
+    from mcp_bridge.central_db import ServersDB
+    from mcp_bridge.schema_registry import compute_schema_fingerprint
+    srv_db = ServersDB(alias)
+    try:
+        # Register the server if not already present.
+        if srv_db.get_server(server) is None:
+            srv_db.register_server(server, ["true"])
+        fp = compute_schema_fingerprint(tools)
+        srv_db.set_schema_fingerprint(server, fp)
+    finally:
+        srv_db.close()
+
+
 # ---------------------------------------------------------------- gate
 
 class TestGate(unittest.TestCase):
@@ -485,7 +506,8 @@ class TestGenerateShims(unittest.TestCase):
         db = client_wirelog_path(self.ALIAS, server)
         conn = _sqlite3.connect(str(db))
         conn.execute(
-            "CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT,"
+            "CREATE TABLE IF NOT EXISTS events "
+            "(seq INTEGER PRIMARY KEY AUTOINCREMENT,"
             " ts REAL, session_id TEXT, server TEXT, kind TEXT, tool TEXT,"
             " outcome TEXT, payload TEXT, payload_sha512 TEXT, prev_hash TEXT,"
             " detail TEXT)")
@@ -496,6 +518,8 @@ class TestGenerateShims(unittest.TestCase):
                                  "names": [t["name"] for t in tools]})))
         conn.commit()
         conn.close()
+        # generate() requires a stored fingerprint; register + set it.
+        _register_server_with_fingerprint(self.ALIAS, server, tools, version)
 
     def test_missing_out_halts(self):
         from mcp_bridge import generate_shims as gs
@@ -1543,7 +1567,8 @@ class TestContentFilePacket(unittest.TestCase):
         db = client_wirelog_path(self.ALIAS, "srv")
         conn = _sqlite3.connect(str(db))
         conn.execute(
-            "CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT,"
+            "CREATE TABLE IF NOT EXISTS events "
+            "(seq INTEGER PRIMARY KEY AUTOINCREMENT,"
             " ts REAL, session_id TEXT, server TEXT, kind TEXT, tool TEXT,"
             " outcome TEXT, payload TEXT, payload_sha512 TEXT, prev_hash TEXT,"
             " detail TEXT)")
@@ -1554,6 +1579,7 @@ class TestContentFilePacket(unittest.TestCase):
                          "names": [t["name"] for t in tools]}),))
         conn.commit()
         conn.close()
+        _register_server_with_fingerprint(self.ALIAS, "srv", tools, version)
 
     def test_template_has_content_file_mode(self):
         from mcp_bridge import generate_shims as gs
@@ -1724,6 +1750,7 @@ class TestShimVersionSkew(unittest.TestCase):
                              "names": ["md_test"]}),))
             conn.commit()
             conn.close()
+            _register_server_with_fingerprint("skewalias", "srv", tools)
             gs.generate("skewalias", "srv", out)
             src = (out / "bridge_call.py").read_text(encoding="utf-8")
             self.assertIn("SHIM_VERSION", src)
@@ -1768,6 +1795,10 @@ class TestShimVersionSkew(unittest.TestCase):
                              "version": "1.0", "names": ["t"]}),))
             conn.commit()
             conn.close()
+            _register_server_with_fingerprint(
+                "recalias", "srv",
+                [{"name": "t", "description": "",
+                  "inputSchema": {"type": "object"}}])
             gs.generate("recalias", "srv", out)
             db = CentralDB()
             try:
@@ -1953,6 +1984,7 @@ class TestUnverifiedShimGuard(unittest.TestCase):
                          "names": [t["name"] for t in tools]}),))
         conn.commit()
         conn.close()
+        _register_server_with_fingerprint(self.ALIAS, "srv", tools, version)
 
     def _generate(self):
         from mcp_bridge import generate_shims as gs
@@ -2030,6 +2062,194 @@ class TestUnverifiedShimGuard(unittest.TestCase):
                         or f.endswith(".verified") or f.endswith(".disabled")]
         self.assertEqual(marker_files, [],
                          f"unexpected marker files: {marker_files}")
+
+
+# ---------------------------------------------------------------- schema fingerprint
+
+class TestSchemaFingerprint(unittest.TestCase):
+    """Issue #16: the schema fingerprint is SHA-512 over a server's entire
+    schema set, deterministic. It is the content-addressed identity shims
+    pass exclusively, and takes priority over version in all lookup paths.
+    Computed at import time, stored per (alias, server)."""
+
+    def test_fingerprint_is_deterministic(self):
+        from mcp_bridge.schema_registry import compute_schema_fingerprint
+        tools = [{"name": "b", "inputSchema": {"type": "object"}},
+                 {"name": "a", "inputSchema": {"type": "string"}}]
+        fp1 = compute_schema_fingerprint(tools)
+        fp2 = compute_schema_fingerprint(tools)
+        self.assertEqual(fp1, fp2)
+
+    def test_fingerprint_is_order_independent(self):
+        from mcp_bridge.schema_registry import compute_schema_fingerprint
+        tools_ab = [{"name": "a", "inputSchema": {"type": "string"}},
+                    {"name": "b", "inputSchema": {"type": "object"}}]
+        tools_ba = [{"name": "b", "inputSchema": {"type": "object"}},
+                    {"name": "a", "inputSchema": {"type": "string"}}]
+        self.assertEqual(compute_schema_fingerprint(tools_ab),
+                         compute_schema_fingerprint(tools_ba))
+
+    def test_different_schemas_different_fingerprint(self):
+        from mcp_bridge.schema_registry import compute_schema_fingerprint
+        t1 = [{"name": "a", "inputSchema": {"type": "string"}}]
+        t2 = [{"name": "a", "inputSchema": {"type": "integer"}}]
+        self.assertNotEqual(compute_schema_fingerprint(t1),
+                            compute_schema_fingerprint(t2))
+
+    def test_store_and_retrieve_fingerprint(self):
+        from mcp_bridge.central_db import CentralDB, ServersDB
+        tmp = tempfile.mkdtemp()
+        orig = os.environ.get("MCP_BRIDGE_HOME")
+        os.environ["MCP_BRIDGE_HOME"] = tmp
+        try:
+            db = CentralDB()
+            try:
+                db.register_client("fpalias", tmp)
+            finally:
+                db.close()
+            srv = ServersDB("fpalias")
+            try:
+                srv.register_server("srv", ["true"])
+                self.assertIsNone(srv.get_schema_fingerprint("srv"))
+                srv.set_schema_fingerprint("srv", "abc123")
+                self.assertEqual(srv.get_schema_fingerprint("srv"),
+                                 "abc123")
+            finally:
+                srv.close()
+        finally:
+            if orig is None:
+                os.environ.pop("MCP_BRIDGE_HOME", None)
+            else:
+                os.environ["MCP_BRIDGE_HOME"] = orig
+
+    def test_fingerprint_unregistered_server_halts(self):
+        from mcp_bridge.central_db import ServersDB, ServerNotFoundError
+        tmp = tempfile.mkdtemp()
+        orig = os.environ.get("MCP_BRIDGE_HOME")
+        os.environ["MCP_BRIDGE_HOME"] = tmp
+        try:
+            from mcp_bridge.central_db import CentralDB
+            db = CentralDB()
+            try:
+                db.register_client("fpalias2", tmp)
+            finally:
+                db.close()
+            srv = ServersDB("fpalias2")
+            try:
+                with self.assertRaises(ServerNotFoundError):
+                    srv.get_schema_fingerprint("nosuch")
+            finally:
+                srv.close()
+        finally:
+            if orig is None:
+                os.environ.pop("MCP_BRIDGE_HOME", None)
+            else:
+                os.environ["MCP_BRIDGE_HOME"] = orig
+
+    def test_generated_shim_carries_fingerprint(self):
+        from mcp_bridge import generate_shims as gs
+        from mcp_bridge.central_db import CentralDB, ServersDB
+        from mcp_bridge.schema_registry import compute_schema_fingerprint
+        tmp = tempfile.mkdtemp()
+        out = Path(tmp) / "shims"
+        workspace = Path(tmp) / "workspace"
+        (workspace / "payloads").mkdir(parents=True)
+        orig = os.environ.get("MCP_BRIDGE_HOME")
+        os.environ["MCP_BRIDGE_HOME"] = tmp
+        try:
+            tools = [{"name": "md_test", "description": "",
+                      "inputSchema": {"type": "object",
+                                      "properties": {"p": {"type": "string"}},
+                                      "required": ["p"]}}]
+            db = CentralDB()
+            try:
+                db.register_client("fpalias3", str(workspace),
+                                   emit_payload_path="payloads")
+            finally:
+                db.close()
+            from mcp_bridge.central_db import client_wirelog_path
+            import sqlite3 as _sqlite3
+            wdb = client_wirelog_path("fpalias3", "srv")
+            conn = _sqlite3.connect(str(wdb))
+            conn.execute(
+                "CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT,"
+                " ts REAL, session_id TEXT, server TEXT, kind TEXT, tool TEXT,"
+                " outcome TEXT, payload TEXT, payload_sha512 TEXT, prev_hash"
+                " TEXT, detail TEXT)")
+            conn.execute(
+                "INSERT INTO events (ts, session_id, server, kind, detail)"
+                " VALUES (1,'s','srv','tools_listed',?)",
+                (json.dumps({"tools": tools, "version": "1.0",
+                             "names": ["md_test"]}),))
+            conn.commit()
+            conn.close()
+            srv = ServersDB("fpalias3")
+            try:
+                srv.register_server("srv", ["true"])
+                fp = compute_schema_fingerprint(tools)
+                srv.set_schema_fingerprint("srv", fp)
+            finally:
+                srv.close()
+            gs.generate("fpalias3", "srv", out)
+            src = (out / "bridge_call.py").read_text(encoding="utf-8")
+            self.assertIn("SCHEMA_FINGERPRINT", src)
+            self.assertIn(fp, src)
+            self.assertIn("--schema-fingerprint", src)
+        finally:
+            if orig is None:
+                os.environ.pop("MCP_BRIDGE_HOME", None)
+            else:
+                os.environ["MCP_BRIDGE_HOME"] = orig
+
+    def test_generate_halts_without_fingerprint(self):
+        from mcp_bridge import generate_shims as gs
+        from mcp_bridge.central_db import CentralDB, ServersDB
+        tmp = tempfile.mkdtemp()
+        out = Path(tmp) / "shims"
+        workspace = Path(tmp) / "workspace"
+        (workspace / "payloads").mkdir(parents=True)
+        orig = os.environ.get("MCP_BRIDGE_HOME")
+        os.environ["MCP_BRIDGE_HOME"] = tmp
+        try:
+            tools = [{"name": "t", "description": "",
+                      "inputSchema": {"type": "object"}}]
+            db = CentralDB()
+            try:
+                db.register_client("fpalias4", str(workspace),
+                                   emit_payload_path="payloads")
+            finally:
+                db.close()
+            from mcp_bridge.central_db import client_wirelog_path
+            import sqlite3 as _sqlite3
+            wdb = client_wirelog_path("fpalias4", "srv")
+            conn = _sqlite3.connect(str(wdb))
+            conn.execute(
+                "CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT,"
+                " ts REAL, session_id TEXT, server TEXT, kind TEXT, tool TEXT,"
+                " outcome TEXT, payload TEXT, payload_sha512 TEXT, prev_hash"
+                " TEXT, detail TEXT)")
+            conn.execute(
+                "INSERT INTO events (ts, session_id, server, kind, detail)"
+                " VALUES (1,'s','srv','tools_listed',?)",
+                (json.dumps({"tools": tools, "version": "1.0",
+                             "names": ["t"]}),))
+            conn.commit()
+            conn.close()
+            # Register server but do NOT set a fingerprint.
+            srv = ServersDB("fpalias4")
+            try:
+                srv.register_server("srv", ["true"])
+            finally:
+                srv.close()
+            with self.assertRaises(SystemExit) as ctx:
+                gs.generate("fpalias4", "srv", out)
+            self.assertIn("no stored schema", str(ctx.exception).lower()
+                          if hasattr(ctx.exception, "__str__") else "")
+        finally:
+            if orig is None:
+                os.environ.pop("MCP_BRIDGE_HOME", None)
+            else:
+                os.environ["MCP_BRIDGE_HOME"] = orig
 
 
 if __name__ == "__main__":

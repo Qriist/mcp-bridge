@@ -58,6 +58,33 @@ CREATE INDEX IF NOT EXISTS idx_registry_server ON registry(server);
 """
 
 
+def compute_schema_fingerprint(tools: list[dict]) -> str:
+    """SHA-512 fingerprint of a server's ENTIRE schema set, deterministic.
+
+    Concatenates every tool's canonicalized inputSchema in deterministic
+    order (sorted by tool name) and hashes the result. Same schema set →
+    same fingerprint, regardless of the order the tools arrived in. A
+    changed schema → a different fingerprint, which is the honest signal
+    that the server's published contract moved.
+
+    Used as the version key for version-less servers AND as the identity
+    shims pass exclusively (--schema-fingerprint), so the shim's contract
+    is content-addressed rather than label-addressed.
+    """
+    import hashlib
+    from mcp_bridge.wirelog import canonical_bytes
+
+    # Deterministic order: sort by tool name.
+    named = sorted(
+        ((t.get("name", ""), t.get("inputSchema")) for t in tools),
+        key=lambda x: x[0])
+    parts = []
+    for name, schema in named:
+        parts.append(canonical_bytes({"name": name, "schema": schema}))
+    blob = b"".join(parts)
+    return hashlib.sha512(blob).hexdigest()
+
+
 class SchemaRegistryError(RuntimeError):
     """Fail-closed: an unregistered version/tool or an unresolvable pointer."""
 

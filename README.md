@@ -318,6 +318,26 @@ requesting permission**. Regenerating shims re-installs the guard —
 regeneration IS the reset, so any bridge upgrade or schema change
 invalidates prior reconciliation.
 
+**Schema fingerprinting.** At import time, the bridge computes a SHA-512
+fingerprint over the server's *entire* schema set (all tools' schemas,
+canonicalized, hashed together in deterministic order). This fingerprint is
+the content-addressed identity of the server's published contract:
+
+- It is stored per `(alias, server)` in the central DB.
+- **Shims pass it exclusively** (`--schema-fingerprint`), so there is no
+  guessing about which key to use. The fingerprint takes priority over the
+  server-reported version in all lookup paths.
+- On mismatch, the bridge halts: the schema contract has changed, the shim
+  must be regenerated. Content packets are unaffected (caller data).
+- The server-reported version is kept for human legibility and the
+  mismatch warning, but the registry rows and shim identity are keyed by
+  fingerprint.
+
+This solves the version-less-server problem (a server reporting no version
+still gets a unique, content-addressed key) and makes the shim's contract
+verifiable: if the schema changes, the fingerprint changes, and old shims
+are rejected before they can fire against a stale contract.
+
 ## Instructions for an AI assistant
 
 If you are an AI working in a project that uses mcp-bridge, this is your

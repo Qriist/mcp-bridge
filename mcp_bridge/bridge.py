@@ -66,7 +66,7 @@ from mcp_bridge.gate import GateError, check_name, load_allowlist
 from mcp_bridge.schema_registry import SchemaRegistry, SchemaRegistryError
 from mcp_bridge.wirelog import Wirelog, sha512_of, canonical_bytes
 
-BRIDGE_VERSION = "0.3.2"
+BRIDGE_VERSION = "0.3.3"
 
 
 def bridge_version() -> str:
@@ -146,11 +146,13 @@ class McpClient:
     """Newline-delimited JSON-RPC 2.0 over the server's stdio."""
 
     def __init__(self, wire: Wirelog, cmd: list[str], timeout: float,
-                 alias: str = "", server: str = ""):
+                 alias: str = "", server: str = "",
+                 schema_fingerprint: Optional[str] = None):
         self.wire = wire
         self.timeout = timeout
         self.alias = alias
         self.server = server
+        self.schema_fingerprint = schema_fingerprint
         self._rid = 0
         self._proc: Optional[subprocess.Popen] = None
         self._cv = threading.Condition()
@@ -402,7 +404,8 @@ def read_args_file(wire: Wirelog, path_str: str, expect: str) -> Any:
 
 def validate_arguments(wire: Wirelog, registry: SchemaRegistry,
                       tool: str, version: str, arguments: dict,
-                      alias: str = "", server: str = "") -> None:
+                      alias: str = "", server: str = "",
+                      fingerprint: Optional[str] = None) -> None:
     """Validate arguments against the server's own published inputSchema.
 
     Validate, NEVER coerce or repair. The bridge may reject arguments; it
@@ -410,12 +413,17 @@ def validate_arguments(wire: Wirelog, registry: SchemaRegistry,
     defaults, no type coercion. This keeps schema validation on the right
     side of 'the bridge adds no tool logic'.
     """
+    # Fingerprint takes priority over version in all lookup paths (issue
+    # #16): the fingerprint is the content-addressed identity of the schema
+    # contract the shim was generated against. Version is the fallback for
+    # callers that don't carry a fingerprint.
+    lookup_key = fingerprint if fingerprint else version
     try:
-        schema = registry.get_shape(tool, version)
+        schema = registry.get_shape(tool, lookup_key)
     except SchemaRegistryError as e:
         halt(wire, "schema_unregistered", str(e))
 
-    shape_sha = registry.shape_sha_for(tool, version)
+    shape_sha = registry.shape_sha_for(tool, lookup_key)
     wire.event("schema_validated", tool=tool, outcome="start", success=True,
                detail={"version": version, "shape_sha512": shape_sha})
 
@@ -734,8 +742,10 @@ def cmd_call(client: McpClient, wire: Wirelog, server: str,
     args = read_args_file(wire, args_path, expect="object")
 
     # Validate against the published schema. Validate, never repair.
+    # Fingerprint takes priority over version in all lookup paths.
     validate_arguments(wire, registry, tool, client.server_version, args,
-                       alias=alias, server=server)
+                       alias=alias, server=server,
+                       fingerprint=client.schema_fingerprint)
 
     # Call.
     try:
@@ -1039,7 +1049,8 @@ def cmd_batch(client: McpClient, wire: Wirelog, server: str,
 
         try:
             validate_arguments(wire, registry, tool, client.server_version,
-                               args, alias=alias, server=server)
+                               args, alias=alias, server=server,
+                               fingerprint=client.schema_fingerprint)
         except SystemExit:
             # The step was ATTEMPTED (args read, validation attempted) but
             # the call never happened. not_run = steps never attempted.
@@ -1563,6 +1574,7 @@ def main(argv: list[str]) -> None:
         result_file: Optional[str] = None
         require_emit = False
         strict_version = False
+        schema_fingerprint: Optional[str] = None
 
         # Operational flags (exact strings, not arguments). They may appear
         # anywhere in the argument list — generated shims group them between
@@ -1606,6 +1618,17 @@ def main(argv: list[str]) -> None:
                 strict_version = True
                 i += 1
                 continue
+            if tok == "--schema-fingerprint":
+                # The shim's schema-contract identity (issue #16): SHA-512
+                # over the server's entire schema set at generation time.
+                # Checked after server resolution, before schema validation.
+                # Fingerprint takes priority over version in all lookups.
+                if i + 1 >= len(rest_args):
+                    halt(None, "usage",
+                         "--schema-fingerprint requires a value")
+                schema_fingerprint = rest_args[i + 1]
+                i += 2
+                continue
             rest.append(tok)
             i += 1
 
@@ -1632,6 +1655,35 @@ def main(argv: list[str]) -> None:
                      f"--require-emit-payload was passed but the emit-payload"
                      f" registration for alias {alias!r} is not satisfiable:"
                      f"\n  {e}")
+
+        # Schema fingerprint check (issue #16): if the shim declares the
+        # schema contract it was generated against, verify it matches the
+        # stored fingerprint. Fingerprint takes priority over version in all
+        # lookup paths. On mismatch: the shim was generated against a
+        # different schema contract — regenerate.
+        if schema_fingerprint is not None:
+            stored_fp = srv_db.get_schema_fingerprint(server_name)
+            if stored_fp is None:
+                halt(None, "schema_fingerprint_missing",
+                     f"--schema-fingerprint was passed but server "
+                     f"{server_name!r} has no stored schema fingerprint. "
+                     f"Run `mcp-bridge-import --alias {alias} {server_name}` "
+                     f"to compute and store it.")
+            if schema_fingerprint != stored_fp:
+                halt(None, "schema_fingerprint_mismatch",
+                     f"This shim was generated against schema fingerprint "
+                     f"{schema_fingerprint[:32]}..., but server "
+                     f"{server_name!r} currently has "
+                     f"{stored_fp[:32]}...\n"
+                     f"\n"
+                     f"  The schema contract has changed. The shim MUST be "
+                     f"regenerated from scratch:\n"
+                     f"    mcp-bridge --alias {alias} {server_name} "
+                     f"generate --out <shim-dir>\n"
+                     f"\n"
+                     f"  Any content packet (--content-file) does NOT need to "
+                     f"be deleted: the packet is caller data, orthogonal to "
+                     f"the schema contract. Regenerate, then reuse the packet.")
 
         cmd = entry["command"]
         expected_version = entry["expected_version"]
@@ -1736,7 +1788,9 @@ def main(argv: list[str]) -> None:
 
         # Spawn + handshake.
         client = McpClient(wire, cmd, timeout, alias=alias,
-                           server=server_name)
+                           server=server_name,
+                           schema_fingerprint=srv_db.get_schema_fingerprint(
+                               server_name))
         version = client.initialize()
 
         # Version pinning: a mismatch is a warning by default, never silently
