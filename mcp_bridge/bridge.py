@@ -66,7 +66,7 @@ from mcp_bridge.gate import GateError, check_name, load_allowlist
 from mcp_bridge.schema_registry import SchemaRegistry, SchemaRegistryError
 from mcp_bridge.wirelog import Wirelog, sha512_of, canonical_bytes
 
-BRIDGE_VERSION = "0.3.4"
+BRIDGE_VERSION = "0.3.5"
 
 
 def bridge_version() -> str:

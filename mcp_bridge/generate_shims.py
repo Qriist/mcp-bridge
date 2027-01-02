@@ -299,6 +299,21 @@ import sys
 import tempfile
 from pathlib import Path
 
+# UTF-8 output discipline (issue #17): on Windows the console code page
+# (cp1252 in most Western locales) cannot encode most non-ASCII, so
+# print(result) crashes with UnicodeEncodeError on valid UTF-8 data from
+# the server — a silent data-loss failure. Reconfigure stdout/stderr to
+# UTF-8 at import so generated shims never crash on non-ASCII output
+# regardless of the host console code page. backslashreplace ensures
+# genuinely undecodable bytes degrade to escapes rather than killing the
+# print. Caller overrides (PYTHONIOENCODING, explicit reconfigure) are
+# respected: reconfigure is a no-op if the stream is already UTF-8.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+    except (AttributeError, OSError):
+        pass
+
 ALIAS = "{alias}"
 SERVER = "{server}"
 # The bridge version these shims were built against. Every invocation passes
